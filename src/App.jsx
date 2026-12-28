@@ -341,7 +341,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026m";
+const APP_VERSION = "12/28/2026n";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -28054,6 +28054,13 @@ function AppInner() {
     addDraftRef.current = null;
   };
   const [showExportReminder, setShowExportReminder] = useState(false);
+  // Set when a backup FOLDER is configured but Chrome no longer grants write access to it. This is
+  // a different failure from "you haven't exported lately", and it must not be treated as one: a
+  // silent load-time run cannot call requestPermission (no user gesture), so it quietly writes
+  // nothing, and the generic reminder it fell back to offers a DOWNLOAD — which stamps the very key
+  // that suppresses the reminder, leaving the folder broken and the warning gone. Backups then stop
+  // for days with nothing on screen saying so. This needs its own banner and a real Reconnect.
+  const [folderPermLost, setFolderPermLost] = useState(false);
   const [showMonthReset, setShowMonthReset]         = useState(false); // banner open (user-initiated)
   const [monthResetAvailable, setMonthResetAvailable] = useState(false); // a new month is detected & unreset — surfaces a button, not an auto-banner
   const [showReminderModal, setShowReminderModal]   = useState(null); // null=closed, true=open all, number=open focused on campaign
@@ -29204,6 +29211,9 @@ function AppInner() {
           // Only (re)request permission during an explicit user action — requestPermission needs a
           // user gesture, so silent "load" runs just fall through to the download fallback instead.
           if (perm !== "granted" && gesture) { try { perm = await h.requestPermission({mode:"readwrite"}); } catch(e){} }
+          // A folder is set up but unwritable right now — say so loudly rather than falling through
+          // to a download that looks like success.
+          setFolderPermLost(perm !== "granted");
           if (perm === "granted") { try { await writeBackupToFolder(h, filename, jsonStr); method="folder"; folderName=h.name; } catch(e){ console.error("Folder backup failed:", e); } }
         }
       }
@@ -29229,6 +29239,8 @@ function AppInner() {
         // Throttle to the SAME ~3-day cadence as the load-time reminder (keyed on EXPORT_KEY, which a
         // manual export, "Remind me later", and silent backups all stamp) so it doesn't nag daily when
         // there's no writable folder. Snoozing/exporting pushes the next nudge out 3 more days.
+        // Only throttle the generic "time to back up" nudge. If a FOLDER is configured and we
+        // couldn't write to it, folderPermLost drives its own banner, which no download can snooze.
         const lastExp = parseInt(localStorage.getItem(EXPORT_KEY) || "0");
         if (!lastExp || (Date.now() - lastExp) / 86400000 >= 3) setShowExportReminder(true);
       }
@@ -29838,6 +29850,26 @@ function AppInner() {
               {/* Just close the panel — keeps the "Close out last month" button around so you can come back. */}
               <button onClick={()=>setShowMonthReset(false)} style={{background:"none",border:`1px solid ${lightMode?"#cbd5e1":"#334155"}`,borderRadius:7,padding:"7px 12px",color:lightMode?"#64748b":"#7a9bbf",fontWeight:600,fontSize:12,cursor:"pointer"}}>Later</button>
             </div>
+          </div>
+        )}
+
+        {folderPermLost && (
+          <div style={{background:lightMode?"#fef2f2":"#1a0808",border:"1px solid #ef444480",borderRadius:10,
+            padding:"12px 18px",marginBottom:14,display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <span style={{fontSize:18}}>🛑</span>
+              <div>
+                <div style={{color:"#ef4444",fontWeight:800,fontSize:13}}>Your daily backup isn't running</div>
+                <div style={{color:lightMode?"#b91c1c":"#fca5a5",fontSize:11,marginTop:1}}>
+                  Chrome has dropped write access to your backup folder, so nothing has been saved to it.
+                  Your data is still here — it just has no copy outside this browser.
+                </div>
+              </div>
+            </div>
+            <button onClick={async()=>{ const m = await runBackup("manual"); await refreshBackupPerm(); if(m) setFolderPermLost(false); }}
+              style={{background:"#ef4444",border:"none",borderRadius:7,padding:"7px 16px",color:"#fff",fontWeight:800,fontSize:12,cursor:"pointer",whiteSpace:"nowrap"}}>
+              Reconnect &amp; back up
+            </button>
           </div>
         )}
 
