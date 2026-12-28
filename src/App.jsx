@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/22/2026g";
+const APP_VERSION = "12/28/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16226,6 +16226,12 @@ function TeamRollupPanel({ onChange }) {
   const onFile = async (e)=>{
     const f = e.target.files && e.target.files[0]; e.target.value="";
     if(!f) return;
+    // Reading a backup out of OneDrive can take real seconds: a cloud-only placeholder makes
+    // file.text() block while OneDrive hydrates it, and until this was added the row just sat
+    // there looking dead — indistinguishable from the app having frozen. Say what's happening,
+    // and clear it in a finally so an error can't leave it stuck spinning.
+    setScanning(true);
+    try {
     // Name the manager from the box if given, else from the file name, else ask.
     let who = (pendingName||"").trim();
     if(!who){
@@ -16247,6 +16253,7 @@ function TeamRollupPanel({ onChange }) {
     const dupe = existingKeyForPerson(base, res.record.cm);
     if(dupe && dupe !== res.record.cm) delete base[dupe];
     commit({ ...base, [res.record.cm]: res.record });
+    } finally { setScanning(false); }
   };
   const drop = (cm)=>{ const n={...teamRef.current}; delete n[cm]; commit(n); };
 
@@ -16388,9 +16395,10 @@ function TeamRollupPanel({ onChange }) {
                 <span title={`Their data is from ${fmtDate((r.exportedAt||"").slice(0,10))} — ${tone.t}. You loaded it ${teamFreshness({exportedAt:r.loadedAt}, now).label}.`}
                   style={{color:tone.c,fontWeight:700,minWidth:92}}>{f.label}</span>
                 <span style={{flex:1}}/>
-                <button onClick={()=>pickFile(r.cm)} title="Load their newest export over this one"
-                  style={{padding:"2px 8px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
-                    background:_l?"#e2e8f0":"#13243d",color:_l?"#475569":"#9fb8b5"}}>↻ Refresh</button>
+                <button onClick={()=>pickFile(r.cm)} disabled={scanning}
+                  title={scanning?"Reading a file\u2026":"Load their newest export over this one"}
+                  style={{padding:"2px 8px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:scanning?"default":"pointer",
+                    background:_l?"#e2e8f0":"#13243d",color:scanning?(_l?"#94a3b8":"#4d6e8a"):(_l?"#475569":"#9fb8b5")}}>{scanning?"\u27f3 Reading\u2026":"\u21bb Refresh"}</button>
                 <button onClick={()=>drop(r.cm)} title="Remove this manager's data from your roll-up (does not touch their tracker)"
                   style={{padding:"2px 7px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",
                     background:"transparent",color:_l?"#94a3b8":"#64748b"}}>✕</button>
