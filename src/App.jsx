@@ -338,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026g";
+const APP_VERSION = "12/28/2026h";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -27440,6 +27440,8 @@ export default function App() {
 }
 
 function AppInner() {
+  // Counts taps on the footer build stamp; 5 toggles Director mode (see the footer for why).
+  const [buildTaps, setBuildTaps] = useState(0);
   const today = getToday();
   const COLS = 12;
   const { confirm, dialog, onResolve } = useConfirm();
@@ -31673,7 +31675,29 @@ function AppInner() {
       )}
       {/* Footer build stamp — tells you which version a CM is running (bump APP_VERSION on each deploy). */}
       <div style={{maxWidth:1500,margin:"18px auto 0",padding:"12px 16px 26px",borderTop:`1px solid ${lightMode?"#e2e8f0":"#111c2e"}`,display:"flex",justifyContent:"center",alignItems:"center"}}>
-        <span style={{fontSize:10,color:lightMode?"#94a3b8":"#3d5a72",letterSpacing:"0.04em"}}>Zeus Tracker · build {APP_VERSION}</span>
+        {/* Clicking the build stamp 5 times unlocks Director mode. ?director=1 still works, but it
+            cannot be typed inside the INSTALLED app — a PWA window has no address bar, and Chrome
+            opens an installed app at its manifest start_url, so a query string added in a tab is
+            dropped before the page ever sees it. That left the documented unlock unreachable for
+            the one person who needs it. A quiet gesture on a 10px footer label is the same threat
+            model as a secret query param (a CM has no reason to find it) and works everywhere. */}
+        <span
+          onClick={()=>{
+            const n = buildTaps + 1;
+            setBuildTaps(n);
+            if(n >= 5){
+              try{
+                const already = localStorage.getItem(DIRECTOR_MODE_KEY) === "1";
+                localStorage.setItem(DIRECTOR_MODE_KEY, already ? "0" : "1");
+                setBuildTaps(0);
+                alert(already
+                  ? "Director mode OFF.\n\nReload to apply."
+                  : "👥 Director mode ON.\n\nReload, then Reports → Org Overview for the Team roll-up panel.");
+              }catch(e){ alert("Couldn't save that setting — storage is blocked in this browser."); }
+            }
+          }}
+          title={buildTaps>0 && buildTaps<5 ? `${5-buildTaps} more` : undefined}
+          style={{fontSize:10,color:lightMode?"#94a3b8":"#3d5a72",letterSpacing:"0.04em",cursor:"default",userSelect:"none"}}>Zeus Tracker · build {APP_VERSION}</span>
       </div>
       <ConfirmDialog dialog={dialog} onResolve={onResolve}/>
     </div>
