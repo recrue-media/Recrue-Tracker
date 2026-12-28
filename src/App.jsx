@@ -338,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026i";
+const APP_VERSION = "12/28/2026j";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16490,6 +16490,10 @@ function TeamRollupPanel({ onChange }) {
             background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
         <button onClick={()=>pickFile(pendingName)} style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,
           border:"none",cursor:"pointer",background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Load a tracker file</button>
+        {/* The whole panel has been a drop target all along, but nothing on screen said so, so the
+            button was the only path anyone could find. Several managers can be dropped at once —
+            each file names its own manager — which the button can't match. */}
+        <span style={{fontSize:11,color:_l?"#94a3b8":"#5a7da3",whiteSpace:"nowrap"}}>or drag files here</span>
         <input ref={fileRef} type="file" accept=".json,application/json" onChange={onFile} style={{display:"none"}}/>
       </div>
       {/* The folder row is the one that scales. Picking files by hand is the fallback for a one-off
