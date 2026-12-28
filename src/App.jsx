@@ -324,7 +324,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026c";
+const APP_VERSION = "12/28/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16255,42 +16255,62 @@ function TeamRollupPanel({ onChange }) {
     try{ window.dispatchEvent(new Event("team-data-changed")); }catch(e){} };
 
   const pickFile = (cmName)=>{ setErr(""); setPendingName(cmName||""); fileRef.current && fileRef.current.click(); };
-  const onFile = async (e)=>{
-    const f = e.target.files && e.target.files[0]; e.target.value="";
+
+  // Shared by the file picker and the drop zone, so a dropped file behaves identically to a chosen
+  // one. Reading a backup out of OneDrive can take real seconds (a cloud-only placeholder makes
+  // file.text() block while OneDrive hydrates it), so the busy state goes up first and comes down
+  // in a finally — otherwise the panel just sits there looking frozen.
+  const loadTrackerFile = async (f, nameHint)=>{
     if(!f) return;
-    // Reading a backup out of OneDrive can take real seconds: a cloud-only placeholder makes
-    // file.text() block while OneDrive hydrates it, and until this was added the row just sat
-    // there looking dead — indistinguishable from the app having frozen. Say what's happening,
-    // and clear it in a finally so an error can't leave it stuck spinning.
+    if(!/\.json$/i.test(f.name)){ setErr(`That's not a tracker export — drop the .json file a manager's tracker saved, not ${f.name}.`); return; }
     setScanning(true);
     try {
-    // Name the manager from the box if given, else from the file name, else ask.
-    let who = (pendingName||"").trim();
-    if(!who){
-      const m = f.name.match(/^([A-Za-z][A-Za-z .'-]{1,30}?)[-_ ]*(campaign|tracker|export)/i);
-      who = m ? m[1].trim() : "";
-    }
-    if(!who){ setErr("Type the manager's name first, then choose their file — the file name doesn't say whose it is."); return; }
-    if(isSelfInRollup(who)){
-      setErr(`That's you — your own campaigns are already in the Org Overview, live and current. Loading a backup of your own tracker only adds a stale copy of what you're already looking at.`);
+      const text = await f.text();
+      // Whose file is this? Trust, in order: the name typed in the box, then the name the export
+      // STAMPS ON ITSELF, then the file name. The file name is last for a reason — a standard
+      // export is called "campaign-tracker-2026-12-28.json", and reading a manager out of that
+      // yields "campaign", which would file their entire book under a manager of that name.
+      let who = (nameHint||"").trim();
+      let source = "the name you typed";
+      if(!who){
+        try{ const p = JSON.parse(text); who = String((p && (p.exportOwner||p.owner)) || "").trim(); }catch(e){}
+        if(who) source = "the file itself";
+      }
+      if(!who){
+        const m = f.name.match(/^([A-Za-z][A-Za-z .'-]{1,30}?)[-_ ]*(campaign|tracker|export)/i);
+        const guess = m ? m[1].trim() : "";
+        // Only believe the file name when it isn't just the export's own prefix.
+        if(guess && !/^(campaign|tracker|export|data|backup)$/i.test(guess)){ who = guess; source = "the file name"; }
+      }
+      if(!who){ setErr("Type the manager's name in the box first — this file doesn't say whose tracker it is."); return; }
+      if(isSelfInRollup(who)){
+        setErr(`That's you — your own campaigns are already in the Org Overview, live and current. Loading a backup of your own tracker only adds a stale copy of what you're already looking at.`);
+        setPendingName("");
+        return;
+      }
+      const res = ingestTeammateExport(text, who, f.name, f.lastModified);
+      if(!res.ok){ setErr(res.error); return; }
+      // Warn, don't block: the file may legitimately be filed under a different label than the name
+      // its owner typed. But say so loudly, because silently filing Jordan's tracker under Nash would
+      // put Jordan's whole book of business under the wrong manager in the roll-up.
+      const mm = ownerMismatch(res.record);
+      setErr(mm
+        ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.`
+        : `✓ Loaded ${res.record.cm} — ${(res.record.campaigns||[]).length} campaigns (filed by ${source}).`);
       setPendingName("");
-      return;
-    }
-    const text = await f.text();
-    const res = ingestTeammateExport(text, who, f.name, f.lastModified);
-    if(!res.ok){ setErr(res.error); return; }
-    // Warn, don't block: the file may legitimately be filed under a different label than the name
-    // its owner typed. But say so loudly, because silently filing Jordan's tracker under Nash would
-    // put Jordan's whole book of business under the wrong manager in the roll-up.
-    const mm = ownerMismatch(res.record);
-    setErr(mm ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.` : "");
-    setPendingName("");
-    // Replace the same person stored under a different spelling instead of adding a second entry.
-    const base = { ...teamRef.current };
-    const dupe = existingKeyForPerson(base, res.record.cm);
-    if(dupe && dupe !== res.record.cm) delete base[dupe];
-    commit({ ...base, [res.record.cm]: res.record });
+      // Replace the same person stored under a different spelling instead of adding a second entry.
+      const base = { ...teamRef.current };
+      const dupe = existingKeyForPerson(base, res.record.cm);
+      if(dupe && dupe !== res.record.cm) delete base[dupe];
+      commit({ ...base, [res.record.cm]: res.record });
+    } catch(e){
+      setErr("Couldn't read that file: "+(e.message||e.name));
     } finally { setScanning(false); }
+  };
+
+  const onFile = async (e)=>{
+    const f = e.target.files && e.target.files[0]; e.target.value="";
+    await loadTrackerFile(f, pendingName);
   };
   const drop = (cm)=>{ const n={...teamRef.current}; delete n[cm]; commit(n); };
 
@@ -16371,11 +16391,32 @@ function TeamRollupPanel({ onChange }) {
 
   const TONE = { fresh:{c:"#22c55e",t:"up to date"}, aging:{c:"#eab308",t:"getting old"}, stale:{c:"#ef4444",t:"too old to trust"} };
 
+  // Drop a manager's export anywhere on this panel, same as the import box elsewhere. dragDepth
+  // counts enter/leave because dragging over a child fires leave on the parent, which would make
+  // the highlight flicker off while the file is still over the panel.
+  const dragDepth = React.useRef(0);
+  const [dragOver, setDragOver] = React.useState(false);
+  const onDragEnter = (e)=>{ if(!(e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes("Files"))) return;
+    e.preventDefault(); dragDepth.current++; setDragOver(true); };
+  const onDragOver  = (e)=>{ if(e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes("Files")) e.preventDefault(); };
+  const onDragLeave = (e)=>{ if(dragDepth.current>0) dragDepth.current--; if(dragDepth.current===0) setDragOver(false); };
+  const onDropFile  = async (e)=>{
+    if(!(e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files.length)) return;
+    e.preventDefault(); dragDepth.current=0; setDragOver(false);
+    if(scanning) return;
+    const files=[...e.dataTransfer.files];
+    // Several managers' files at once is the natural thing to try, so handle it rather than
+    // silently taking the first. One at a time: each needs its own name resolved.
+    for(const f of files) await loadTrackerFile(f, files.length===1 ? pendingName : "");
+  };
+
   return (
-    <div style={{border:`1px solid ${_l?"#e2e8f0":"#1e3a5f"}`,borderRadius:10,padding:12,marginBottom:14,
-      background:_l?"#f8fafc":"#0b1628"}}>
+    <div onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDropFile}
+      style={{border:`1px ${dragOver?"dashed":"solid"} ${dragOver?"#00c896":(_l?"#e2e8f0":"#1e3a5f")}`,borderRadius:10,padding:12,marginBottom:14,
+      background:dragOver?(_l?"#f0fdf9":"#031a14"):(_l?"#f8fafc":"#0b1628"),transition:"background .12s,border-color .12s"}}>
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:names.length?10:0}}>
         <span style={{fontSize:12.5,fontWeight:800,color:_l?"#0f172a":"#e2e8f0"}}>👥 Team roll-up</span>
+        {dragOver && <span style={{fontSize:11,fontWeight:700,color:"#00c896"}}>⬇ Drop to load</span>}
         <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
           {names.length ? `${names.length} manager${names.length!==1?"s":""} · ${totalCamps.toLocaleString()} campaigns · read-only` : "no teammate files loaded"}
         </span>
