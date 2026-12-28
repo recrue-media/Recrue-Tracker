@@ -338,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026f";
+const APP_VERSION = "12/28/2026g";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -24843,13 +24843,9 @@ function DirectorModeRow({ lightMode=false }) {
   // was recoverable (?director=1 again) but it read as a one-way door, which is its own bug. Once
   // the row has been shown in this page session it stays shown, so unticking is plainly reversible
   // — it only disappears on the NEXT load, by which point the choice was deliberate.
-  const [urlUnlock] = React.useState(()=>{
-    try{
-      if(new URLSearchParams(location.search).get("director")!=="1") return false;
-      localStorage.setItem(DIRECTOR_MODE_KEY, "1");
-      return true;
-    }catch{ return false; }
-  });
+  // Boot already applied the unlock; this only mirrors it so the row reveals itself in the same
+  // page load the link was followed in.
+  const [urlUnlock] = React.useState(()=>applyDirectorUrlUnlock());
   React.useEffect(()=>{ if(urlUnlock && !on){ setOn(true); setNeedsReload(true); } }, [urlUnlock]);
   const shownOnce = React.useRef(on || urlUnlock);
   if(on || urlUnlock) shownOnce.current = true;
@@ -27407,6 +27403,22 @@ function HomeDashboard({ campaigns, monthPnl=null, archive=[], reminders, activi
   );
 }
 
+// ?director=1 unlocks Director mode for this browser. This has to run at BOOT — after the store has
+// hydrated (so the write isn't clobbered) but before AppInner's useState initializers read the flag.
+//
+// The first version lived inside the Config panel's own component, which meant the flag was only
+// written if you happened to open Config → General while the query string was still on the URL.
+// Following the link and going anywhere else — or landing on Home, which is the default tab — wrote
+// nothing at all, so the documented "visit with ?director=1" simply didn't work and looked exactly
+// like Director mode being missing from the build.
+function applyDirectorUrlUnlock(){
+  try{
+    if(new URLSearchParams(location.search).get("director")!=="1") return false;
+    localStorage.setItem(DIRECTOR_MODE_KEY, "1");
+    return true;
+  }catch(e){ return false; }
+}
+
 // Boot gate: block the first render until the IndexedDB data store has hydrated into _memCache, so
 // AppInner's useState initializers (which read localStorage synchronously) see the real data, not an
 // empty store. Shows a tiny splash for the ~1 frame hydration takes. If IDB is unavailable the hydrate
@@ -27415,8 +27427,8 @@ export default function App() {
   const [ready, setReady] = useState(_idbHydrated);
   useEffect(() => {
     let on = true;
-    if (_idbHydrated) { setReady(true); return; }
-    bootHydrateKv().then(() => { if (on) setReady(true); });
+    if (_idbHydrated) { applyDirectorUrlUnlock(); setReady(true); return; }
+    bootHydrateKv().then(() => { if (on) { applyDirectorUrlUnlock(); setReady(true); } });
     return () => { on = false; };
   }, []);
   if (!ready) return (
