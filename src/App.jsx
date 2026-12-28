@@ -292,7 +292,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026a";
+const APP_VERSION = "12/28/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -28875,9 +28875,15 @@ function AppInner() {
     try {
       downloadBackupFile(`campaign-tracker-${today}.json`, JSON.stringify(buildBackupPayload(), null, 2));
       localStorage.setItem(EXPORT_KEY,Date.now().toString());
-      // A manual JSON export IS a full backup — record it as today's backup too, so the auto-backup
-      // daily trigger (which keys off lastBackupDate) doesn't re-nudge the banner on the next refresh.
-      saveBackupCfg({ lastBackupDate: getToday(), lastBackupAt: Date.now() });
+      // ↓ JSON writes to the DOWNLOADS folder, which is not the backup folder. Recording it as the
+      // day's backup used to suppress the real folder write (the daily trigger returns early when
+      // lastBackupDate is today), so downloading a copy silently cancelled that day's backup and
+      // the folder the whole team roll-up reads went stale with nothing appearing wrong.
+      // It only counts when Downloads IS the backup target.
+      const _bc = readBackupCfg();
+      if (_bc.method === "download" || !_bc.folderName) {
+        saveBackupCfg({ lastBackupDate: getToday(), lastBackupAt: Date.now() });
+      }
       setShowExportReminder(false);
     } catch(e){ alert("Export failed: "+e.message); }
   };
@@ -28970,10 +28976,12 @@ function AppInner() {
     const cfg = readBackupCfg();
     if (!cfg.enabled) return;
     if (cfg.lastBackupDate === getToday()) return;
-    // Also skip if a manual export / "Remind me later" snooze already happened today (both set
-    // EXPORT_KEY) — otherwise the load-run keeps re-nudging the backup banner on every refresh.
+    // Same trap one level down: EXPORT_KEY is set by a manual download AND by "Remind me later"
+    // on the export banner. Honouring it when a real backup FOLDER is configured meant snoozing a
+    // reminder, or downloading a copy, skipped that day's folder write. Only Downloads-as-backup
+    // can be satisfied by a download.
     const lastExp = parseInt(localStorage.getItem(EXPORT_KEY) || "0");
-    if (lastExp && new Date(lastExp).toDateString() === new Date().toDateString()) return;
+    if (cfg.method !== "folder" && lastExp && new Date(lastExp).toDateString() === new Date().toDateString()) return;
     const t = setTimeout(() => { runBackup("load"); }, 1800);
     return () => clearTimeout(t);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
