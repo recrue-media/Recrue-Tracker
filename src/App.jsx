@@ -262,9 +262,12 @@ function teamFreshness(rec, nowMs){
   const hrs = Math.max(0, ((nowMs||Date.now()) - t) / 36e5);
   const days = Math.floor(hrs/24);
   const label = hrs < 1 ? "just now" : hrs < 24 ? `${Math.floor(hrs)}h ago` : days===1 ? "1 day ago" : `${days} days ago`;
-  // 2+ days is the same threshold the Pacing "went dark" overlay uses — a CM who hasn't opened
-  // their tracker in 2 days has numbers you shouldn't be making calls on.
-  return {days, label, tone: hrs < 36 ? "fresh" : hrs < 72 ? "aging" : "stale"};
+  // Tuned to the way files actually arrive. These were 36h/72h back when every tracker auto-synced
+  // a backup daily, so three days of silence meant something had broken. Uploads are now manual and
+  // deliberately every few days, so at those thresholds a file that is exactly as fresh as the
+  // process allows shows red — and a warning that fires during normal operation is one you stop
+  // reading, which costs you the real ones.
+  return {days, label, tone: hrs < 96 ? "fresh" : hrs < 168 ? "aging" : "stale"};
 }
 
 // The merged list handed to Org Overview. Each campaign is TAGGED with its manager — and the tag
@@ -338,7 +341,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026k";
+const APP_VERSION = "12/28/2026m";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -1001,6 +1004,20 @@ function derivePartnerAbbr(name){
 function addedAt(c){
   const n = Number(c && c.id);
   if(!isFinite(n) || n < 1.4e12 || n > Date.now()) return 0;
+  return n;
+}
+
+// How many of these campaigns were CREATED in the last `days` days. Campaign ids are Date.now()
+// at creation, so this is "how much has landed on this person lately" — the number that says
+// whether to hand them the next IO or let them catch up. It is deliberately not the same question
+// as how many they run in total: a manager can be at 70 and drowning, or at 150 and steady.
+//
+// A converted or imported book reads 0 here, which is right — those campaigns are that person's
+// existing load, not work you just handed them. Only real additions from this point count.
+function addedWithin(list, days){
+  const cut = Date.now() - days*864e5;
+  let n = 0;
+  (list||[]).forEach(c=>{ const t = addedAt(c); if(t && t >= cut) n++; });
   return n;
 }
 
@@ -16307,7 +16324,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
 // store, and shows how fresh each one is. Freshness is the point: the failure mode of a file-based
 // roll-up isn't bad data, it's OLD data that looks current. So every teammate carries a visible
 // age, and anything past ~3 days is called out rather than blending in.
-function TeamRollupPanel({ onChange }) {
+function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
   const _l = _lm;
   const [team, setTeam] = React.useState(()=>loadTeamData());
   const [err, setErr] = React.useState("");
@@ -16534,6 +16551,24 @@ function TeamRollupPanel({ onChange }) {
       {err && <div style={{fontSize:11.5,color:"#ef4444",fontWeight:600,marginBottom:8}}>{err}</div>}
       {names.length>0 && (
         <div style={{display:"flex",flexDirection:"column",gap:4}}>
+          {/* Your own line, first. The whole point of this panel is comparing how much each manager
+              is carrying — which you cannot do with every number but your own. No freshness dot or
+              buttons: this tracker's data is live by definition, never a loaded snapshot. */}
+          {(ownCampaigns||[]).length>0 && (
+            <div style={{display:"flex",alignItems:"center",gap:9,fontSize:11.5,
+              color:_l?"#334155":"#c7d9ea",padding:"3px 0",opacity:.85}}>
+              <span style={{width:9,height:9,borderRadius:999,background:"transparent",flexShrink:0}}/>
+              <span style={{fontWeight:700,minWidth:120,color:hue[ownName]||undefined}}>{ownName||"You"}</span>
+              <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:160}}>
+                {(ownCampaigns||[]).length.toLocaleString()} campaigns
+                {(()=>{ const nw=addedWithin(ownCampaigns,7); return (
+                  <span style={{marginLeft:7,fontWeight:nw>=10?800:600,
+                    color: nw===0 ? (_l?"#cbd5e1":"#3d5a72") : nw>=10 ? "#fbbf24" : (_l?"#64748b":"#7a9bbf")}}>
+                    {nw>=10?"⚠ ":""}+{nw} new (7d)</span>); })()}
+              </span>
+              <span style={{color:_l?"#94a3b8":"#4d6e8a",fontWeight:700,minWidth:92}}>this tracker</span>
+            </div>
+          )}
           {names.map(n=>{
             const r=team[n], f=teamFreshness(r, now), tone=TONE[f.tone];
             return (
@@ -16544,7 +16579,12 @@ function TeamRollupPanel({ onChange }) {
                 <span style={{width:9,height:9,borderRadius:999,background:tone.c,flexShrink:0}}/>
                 <span style={{fontWeight:700,minWidth:120,color:hue[r.cm]||undefined}}>{r.cm}</span>
                 <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:160}}>
-                  {(r.campaigns||[]).length.toLocaleString()} campaigns · {(r.reminders||[]).length.toLocaleString()} reminders
+                  {(r.campaigns||[]).length.toLocaleString()} campaigns
+                  {(()=>{ const nw=addedWithin(r.campaigns,7); return (
+                    <span title={`${nw} campaign${nw!==1?"s":""} created in their tracker in the last 7 days. 10+ is a lot to absorb at once — worth easing off before the next handover.`}
+                      style={{marginLeft:7,fontWeight:nw>=10?800:600,
+                        color: nw===0 ? (_l?"#cbd5e1":"#3d5a72") : nw>=10 ? "#fbbf24" : (_l?"#64748b":"#7a9bbf")}}>
+                      {nw>=10?"⚠ ":""}+{nw} new (7d)</span>); })()}
                 </span>
                 <span title={`Their data is from ${fmtDate((r.exportedAt||"").slice(0,10))} — ${tone.t}. You loaded it ${teamFreshness({exportedAt:r.loadedAt}, now).label}.`}
                   style={{color:tone.c,fontWeight:700,minWidth:92}}>{f.label}</span>
@@ -16854,7 +16894,7 @@ function ReportsTabWrapper({ campaigns=[], archive=[], reminders=[] }) {
       </div>
       {/* The roll-up panel sits above Org Overview only — the Client Report builder is a per-client
           deliverable and has no business pulling in other managers' campaigns. */}
-      {directorMode && view==="overview" && <TeamRollupPanel onChange={setTeam}/>}
+      {directorMode && view==="overview" && <TeamRollupPanel onChange={setTeam} ownCampaigns={campaigns||[]} ownName={rollupSelfName()}/>}
       {directorMode && view==="overview" && (()=>{
         const own = (()=>{ try{ const s=localStorage.getItem(REVENUE_SUMMARY_KEY); return s?JSON.parse(s):null; }catch(e){ return null; } })();
         const ms = orgMoneyMonths(own, team);
