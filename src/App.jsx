@@ -291,12 +291,26 @@ function mergedOrgCampaigns(ownCampaigns, ownName, teamData){
 // Which Quick Check-in FILE SOURCE a tracker platform's delivery comes from — used to seed check-in
 // name-memory (so e.g. a mid-flight tactic switch's campaigns are REMEMBERED on the next drop, not
 // re-matched by a weak fuzzy score). Mirrors SOURCE_PLATFORMS (the inverse map) in QuickCheckInPanel.
+// Every platform a Google Ads export may legitimately map to: the two built-ins plus any CUSTOM
+// platform the user has filed under the Google vendor (e.g. GDN, Google Display). This has to be
+// computed, not hard-coded: a custom platform missing from the source gate is unmappable even by
+// hand — the file simply never offers it — which is the same trap TDBP hit on the TradeDesk side.
+function googlePlatforms(){
+  const out = ["SEM","YT"];
+  try{
+    const cp = loadCustomPlatforms();
+    (cp.platforms||[]).forEach(p=>{
+      if(((cp.vendors||{})[p]||"").toLowerCase() === "google" && !out.includes(p)) out.push(p);
+    });
+  }catch(e){}
+  return out;
+}
 function platformToFileSource(platform){
   if(["FB","FBV","IG"].includes(platform)) return "Facebook/Meta";
   if(platform==="SP") return "Snapchat";
   if(["TD","TDV","TDA","TDBP","CTV","OTT","OTTD"].includes(platform)) return "TradeDesk";
   if(platform==="DSP") return "DSP";
-  if(["SEM","YT"].includes(platform)) return "Google";
+  if(googlePlatforms().includes(platform)) return "Google";
   if(["GCTV","PCTV","AECTV"].includes(platform)) return "Madhive";
   return null;
 }
@@ -324,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026e";
+const APP_VERSION = "12/28/2026f";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -1686,7 +1700,7 @@ const PLATFORM_SNAPSHOT_FIELD = {
   // TradeDesk campaign, so its per-line breakdown surfaces through the same pacing viewer + MTD readers.
   GCTV:"ttdSnapshots", PCTV:"ttdSnapshots", AECTV:"ttdSnapshots",
   DSP:"dspSnapshots",
-  SEM:"googleSnapshots", YT:"googleSnapshots",
+  SEM:"googleSnapshots", YT:"googleSnapshots", GDN:"googleSnapshots",
   SP:"snapSnapshots", TT:"snapSnapshots",
 };
 // Copy the synced snapshot's mtd metrics into the flat c.* fields (as strings, matching
@@ -19112,7 +19126,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // This is the primary guard against cross-platform false matches (e.g. Netflix TD → Pearl Hawaii CTV).
   const SOURCE_PLATFORMS = {
     "TradeDesk":     new Set(["TD","TDV","TDA","TDBP","CTV","OTT","OTTD"]),
-    "Google":        new Set(["SEM","YT"]),
+    "Google":        new Set(googlePlatforms()),   // SEM + YT + any custom Google-vendor platform (GDN…)
     "Facebook/Meta": new Set(["FB","FBV","IG"]),
     "Snapchat":      new Set(["SP"]),
     "TikTok":        new Set(["TT"]),
@@ -19186,22 +19200,48 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // the campaign name says YouTube/YT. Lets us route a client's SEM row to their SEM campaign and their
   // YT row to their YT campaign — otherwise both rows (same Account Name) land on ONE campaign and the
   // Search spend books onto the YouTube line (or vice-versa). Mirrors the TVsci tactic routing.
-  function googleRowIsYouTube(row){
-    // Native Google Ads UI export gives the tactic outright in "Campaign type" (Search / Video / Display).
-    const ctype = (row["Campaign type"]||row["Campaign Type"]||"").toString().trim().toLowerCase();
-    if (ctype === "video") return true;
-    if (ctype === "search" || ctype === "display" || ctype === "shopping") return false;
+  function googleRowTactic(row, googlePlats){
     const clean = v => (v==null?"":v).toString().replace(/[$,%,\s]/g,"");
+    const name  = (row["Campaign Name"]||row["Campaign"]||"").toString();
+    const displayPlat = (googlePlats||["SEM","YT"]).find(p => p!=="SEM" && p!=="YT") || null;
+
+    // The native Google Ads UI export states the tactic outright. Trust it over anything inferred.
+    const ctype = (row["Campaign type"]||row["Campaign Type"]||"").toString().trim().toLowerCase();
+    if (ctype === "video") return "YT";
+    if (ctype === "display") return displayPlat || "SEM";
+    if (ctype === "search" || ctype === "shopping") return "SEM";
+
+    // YouTube first: TrueView views or a CPV rate are unambiguous, and they must win over any name
+    // or economics test — "RILOT - Behavioral (Holiday 2026)" is a YouTube buy despite reading like
+    // a display line, and only the view count says so.
     const views = parseInt(clean(row["TrueView views"]||row["TrueView Views"]||row["TrueView Video Views"]||row["Trueview Video Views"]||row["Video Views"]||row["Video views"]||row["Views"]))||0;
-    if (views > 0) return true;
+    if (views > 0) return "YT";
     const cpv = clean(row["Avg. CPV"]||row["Avg CPV"]||row["CPV"]);
-    if (cpv && parseFloat(cpv) > 0) return true;
-    return /youtube|\(yt\)|\byt\b/i.test((row["Campaign Name"]||row["Campaign"]||"").toString());
+    if (cpv && parseFloat(cpv) > 0) return "YT";
+    if (/youtube|\(yt\)|\byt\b/i.test(name)) return "YT";
+
+    // Search vs Display, when the export omits "Campaign type" (the TapClicks-style sheet does).
+    // Search is bought on CLICKS and display on IMPRESSIONS, and the two separate by an order of
+    // magnitude on both axes — across a real 56-row export, display ran $0.72-$1.90 CPM at
+    // 0.02-0.83% CTR while search ran $24.88+ at 2.21%+. The thresholds sit in the empty middle of
+    // that gap, and BOTH must agree before a row is called display, so an odd campaign on one axis
+    // stays SEM (today's behaviour) rather than being quietly re-routed.
+    if (displayPlat) {
+      if (/\bdisplay\b|\bgdn\b|\bbanner\b|remarketing/i.test(name)) return displayPlat;
+      const cpm = parseFloat(clean(row["Avg. CPM"]||row["Avg CPM"]||row["CPM"]))||0;
+      const ctrRaw = parseFloat(clean(row["CTR"]||row["Ctr"]))||0;
+      const ctrPct = ctrRaw > 1 ? ctrRaw : ctrRaw * 100;   // the sheet may store 0.0083 or 0.83
+      if (cpm > 0 && cpm < 10 && ctrPct < 1.5) return displayPlat;
+    }
+    return "SEM";
   }
+  // Kept for callers that only care whether a row is YouTube.
+  function googleRowIsYouTube(row){ return googleRowTactic(row) === "YT"; }
+
   // Exact-first matching: Google client name → SEM/YT campaign. `preferPlat` ("SEM" | "YT" | "") routes
   // the row to its own tactic first, then falls back to the other so a client with only one of the two
   // still matches.
-  function matchGoogleToTracker(clientName, camps, preferPlat){
+  function matchGoogleToTracker(clientName, camps, preferPlat, rowName){
     if (!clientName) return "";
     const cn = clientName.toLowerCase().trim();
     const googleGeneric = new Set([
@@ -19213,12 +19253,40 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     const tryPool = (plats) => {
       const pool = camps.filter(c => plats.includes(c.platform));
       if (!pool.length) return "";
-      const exact = pool.find(c => c.campaignName.trim().toLowerCase() === cn);
-      if (exact) return String(exact.id);
-      const sub = pool.find(c => c.campaignName.trim().toLowerCase().includes(cn));
-      if (sub) return String(sub.id);
-      const rev = pool.find(c => { const cname = c.campaignName.trim().toLowerCase(); return cname.length >= 8 && cn.includes(cname); });
-      if (rev) return String(rev.id);
+      // One Google ACCOUNT often holds several campaigns that are separate lines in the tracker —
+      // "DDL-Paul Masse_ZB" covers Buick, Chevy EP and Chevy Wakefield. Matching on the account name
+      // alone makes all three rows resolve to whichever campaign happens to be found first, so the
+      // whole client's YouTube spend piles onto one line and the other two stay empty. When the
+      // account matches several campaigns, fall back to the ROW's own campaign name to tell them
+      // apart — that is the only place the Buick/Chevy distinction exists.
+      const pickOf = (list) => {
+        if (list.length <= 1) return list.length ? String(list[0].id) : "";
+        const words = str => String(str||"").toLowerCase().replace(/[^a-z0-9]+/g," ").split(" ").filter(Boolean);
+        const rowWords = new Set(words(rowName));
+        if (!rowWords.size) return String(list[0].id);
+        let best = null, bestShare = 0;
+        list.forEach(c => {
+          // Only the words that tell these candidates APART carry information — the shared client
+          // name ("paul masse") is in all of them and must not score. Compare whole words, not
+          // substrings, so a two-letter tag like "EP" can count without "ep" also matching inside
+          // an unrelated word.
+          const own = words(c.campaignName);
+          const distinctive = own.filter(w => w.length > 1 && !list.every(o => words(o.campaignName).includes(w)));
+          if (!distinctive.length) return;
+          // Score by the SHARE of a candidate's distinctive words the row mentions, not the raw
+          // count: "Chevy EP" and "Chevy Wakefield" both match on "chevy", and only the share
+          // (2 of 2 versus 1 of 2) separates them.
+          const share = distinctive.filter(w => rowWords.has(w)).length / distinctive.length;
+          if (share > bestShare) { best = c; bestShare = share; }
+        });
+        return String((best || list[0]).id);
+      };
+      const exact = pool.filter(c => c.campaignName.trim().toLowerCase() === cn);
+      if (exact.length) return pickOf(exact);
+      const sub = pool.filter(c => c.campaignName.trim().toLowerCase().includes(cn));
+      if (sub.length) return pickOf(sub);
+      const rev = pool.filter(c => { const cname = c.campaignName.trim().toLowerCase(); return cname.length >= 8 && cn.includes(cname); });
+      if (rev.length) return pickOf(rev);
       const distinctiveWords = cn.split(/\s+/).filter(w => w.length > 3 && !googleGeneric.has(w));
       if (distinctiveWords.length > 0) {
         let best = null, bestCount = 0;
@@ -19232,7 +19300,12 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       return "";
     };
     // Route to the row's own tactic first, then the other platform as fallback.
-    const order = preferPlat === "YT" ? [["YT"],["SEM"]] : preferPlat === "SEM" ? [["SEM"],["YT"]] : [["SEM","YT"]];
+    // Route to the row's OWN tactic first, then fall back to the rest, so a client that runs only
+    // one of the three still matches instead of going unmapped.
+    const all = googlePlatforms();
+    const order = preferPlat && all.includes(preferPlat)
+      ? [[preferPlat], all.filter(p => p !== preferPlat)]
+      : [all];
     for (const plats of order) { const id = tryPool(plats); if (id) return id; }
     return "";
   }
@@ -20073,16 +20146,16 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         // Route this row to its own tactic FIRST: a YouTube/Video row → the client's YT campaign, a
         // Search row → their SEM campaign — so Search spend can't book onto the YouTube line (or vice-
         // versa). Tactic comes from "Campaign type" (native UI export) or views/CPV/name (TapClicks).
-        const tactic = googleRowIsYouTube(row) ? "YT" : "SEM";
+        const tactic = googleRowTactic(row, googlePlatforms());
         const accName = getGoogleAccountName(row);
         // TapClicks export: match by the stable Account Name ("COM-Envista Credit Union_LR" → "Envista
         // Credit Union"). The native Google Ads UI export has NO Account Name, so fall back to a client
         // name derived from the campaign name — still tactic-routed.
-        let matchedId = accName ? matchGoogleToTracker(getGoogleClientName(accName), matchCandidates, tactic) : "";
+        let matchedId = accName ? matchGoogleToTracker(getGoogleClientName(accName), matchCandidates, tactic, getCampName(row, source)) : "";
         let conf = 0.8;
         if(!matchedId){
           const csvName = getCampName(row, source);
-          matchedId = matchGoogleToTracker(googleClientLabel(csvName), matchCandidates, tactic);
+          matchedId = matchGoogleToTracker(googleClientLabel(csvName), matchCandidates, tactic, csvName);
           if(matchedId){ conf = 0.75; }
           else if(csvName){
             // Tactic-scoped fuzzy fallback — prefer same-platform (YT/SEM) campaigns so a Search row can't
@@ -20918,7 +20991,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                         if(mid){reMap[i]=mid;reConf[i]=0.8;autoC++;}
                       } else if(fileSource==="Google"){
                         const aN=getGoogleAccountName(row); const clN=getGoogleClientName(aN);
-                        const mid=matchGoogleToTracker(clN,cands2,googleRowIsYouTube(row)?"YT":"SEM");
+                        const mid=matchGoogleToTracker(clN,cands2,googleRowTactic(row, googlePlatforms()),getCampName(row,"Google"));
                         if(mid){reMap[i]=mid;reConf[i]=0.8;autoC++;}
                         else {
                           const csvN=getCampName(row,fileSource);
@@ -24941,7 +25014,7 @@ function PlatformConfig({ campaigns=[], metaSyncStatus=null, metaSyncInfo=null, 
   const metaActive = campaigns.filter(c=>["FB","FBV","IG"].includes(c.platform) && c.status==="active");
   const ttdActive  = campaigns.filter(c=>c.platform==="TD"  && c.status==="active");
   const dspActive    = campaigns.filter(c=>c.platform==="DSP" && c.status==="active");
-  const googleActive = campaigns.filter(c=>["SEM","YT"].includes(c.platform) && c.status==="active");
+  const googleActive = campaigns.filter(c=>googlePlatforms().includes(c.platform) && c.status==="active");
   const snapActive   = campaigns.filter(c=>c.platform==="SP" && c.status==="active");
   const metaFiltered = q ? metaActive.filter(c=>c.campaignName.toLowerCase().includes(q)||c.mediaPartner.toLowerCase().includes(q)||partnerAbbrOf(c.mediaPartner, cachedPartnerAbbrMap()).toLowerCase().includes(q)) : metaActive;
   const ttdFiltered  = q ? ttdActive.filter(c=>c.campaignName.toLowerCase().includes(q)||c.mediaPartner.toLowerCase().includes(q)||partnerAbbrOf(c.mediaPartner, cachedPartnerAbbrMap()).toLowerCase().includes(q))  : ttdActive;
