@@ -338,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026j";
+const APP_VERSION = "12/28/2026k";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15912,6 +15912,12 @@ function OrgMatrixView({ campaigns=[] }) {
   }, [rows, ql, cmFilter, newOnly, partnerAbbr]);
   const partnersSorted = Object.keys(byPartner).sort();
   const totalClients = partnersSorted.reduce((s,p)=>s+Object.keys(byPartner[p]).length,0);
+  // A ROW here is a client, not a campaign — "LOOS Homes" is one row carrying four platform lines.
+  // The header used to label the row count "campaigns", so a 151-campaign book read as 93 and a
+  // teammate's 71 read as 44, with no way to tell whether the rest had been filtered out or merged.
+  // Report both: the campaign count is what anyone actually wants to know, the client count explains
+  // why the table is shorter than it.
+  const totalLines = partnersSorted.reduce((s,p)=>s+Object.values(byPartner[p]).reduce((n,g)=>n+(g.lines?g.lines.length:0),0),0);
   const fmtK = n => n>=1000000?(+(n/1000000).toFixed(2))+"M":n>=1000?(+(n/1000).toFixed(n>=10000?0:1))+"K":String(Math.round(n||0));
   const fmtMd = iso => { const m=(iso||"").match(/^(\d{4})-(\d{2})-(\d{2})/); return m?`${parseInt(m[2])}/${parseInt(m[3])}/${m[1].slice(2)}`:"—"; };
   // colors
@@ -15952,7 +15958,7 @@ td.chk{text-align:center;font-weight:800;color:#0a7d3a;} td.r{text-align:right;}
 td.note{white-space:normal;max-width:220px;font-size:8.5px;color:#b45309;} .stat{font-size:7.5px;font-weight:800;text-transform:uppercase;margin-right:5px;letter-spacing:.03em;}
 tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:12px;color:#94a3b8;font-size:9px;display:flex;justify-content:space-between;}</style></head><body>
 <h1>Org Campaign Overview</h1>
-<div class="sub">${totalClients} campaigns · ${partnersSorted.length} partners · ${platforms.length} platforms · Generated ${esc(today)}</div>
+<div class="sub">${totalLines} campaigns · ${totalClients} clients · ${partnersSorted.length} partners · ${platforms.length} platforms · Generated ${esc(today)}</div>
 <table><thead><tr><th style="text-align:left">Campaign</th><th style="text-align:left">Category</th><th style="text-align:left">Campaign Mgr</th>${platCols}<th>Start</th><th>End</th><th>${metric==="budget"?"Budget":"Impr"}</th><th style="text-align:left">Notes</th></tr></thead><tbody>${bodyRows}</tbody></table>
 <div class="foot"><span>Org Overview</span><span>&#10003; = runs on that platform</span></div>
 <script>window.onload=()=>setTimeout(()=>window.print(),350)</script></body></html>`;
@@ -15997,7 +16003,8 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
       {/* Controls */}
       <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginBottom:12}}>
         <div style={{fontSize:18,fontWeight:800,color:txt}}>📊 Org Overview</div>
-        <span style={{fontSize:12,color:txtS}}>{totalClients} campaign{totalClients!==1?"s":""} · {partnersSorted.length} partner{partnersSorted.length!==1?"s":""} · {platforms.length} platforms</span>
+        <span style={{fontSize:12,color:txtS}} title="One row per client — a client running four platforms is four campaigns on one row">
+          {totalLines.toLocaleString()} campaign{totalLines!==1?"s":""} · {totalClients} client{totalClients!==1?"s":""} · {partnersSorted.length} partner{partnersSorted.length!==1?"s":""} · {platforms.length} platforms</span>
         <span style={{flex:1}}/>
         <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search client / partner / manager…"
           style={{background:_lm?"#ffffff":"#0e1a2e",border:`1px solid ${cardBd}`,borderRadius:7,padding:"7px 11px",color:txt,fontSize:12.5,width:240,outline:"none"}}/>
