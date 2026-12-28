@@ -338,7 +338,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026h";
+const APP_VERSION = "12/28/2026i";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -24832,24 +24832,20 @@ function DirectorModeRow({ lightMode=false }) {
   const [on, setOn] = React.useState(()=>{ try{ return localStorage.getItem(DIRECTOR_MODE_KEY)==="1"; }catch{ return false; } });
   const [needsReload, setNeedsReload] = React.useState(false);
   const flip = (v)=>{ setOn(v); try{ localStorage.setItem(DIRECTOR_MODE_KEY, v?"1":"0"); }catch{} setNeedsReload(true); };
-  // A CM should never SEE this row. It isn't a security boundary (folder permissions are), but an
-  // unexplained "Director mode" checkbox in a CM's settings is both clutter and an invitation to
-  // poke at something that isn't theirs. So the row only renders once the flag exists on this
-  // browser — turned on the first time by visiting the app with ?director=1, which a CM has no
-  // reason to type.
+  // This row used to be HIDDEN until you unlocked it with ?director=1, to keep an unexplained
+  // checkbox out of a CM's Config. That cost far more than it bought. It was never a security
+  // boundary — the real one is which Drive folder a person has been shared, and a CM who ticked
+  // this would see "no teammate files loaded" and nothing else — but it DID lock the director out
+  // of his own feature: the flag is per-origin, so moving the app to a new domain silently reset
+  // it, and the unlock could not be typed at all inside the installed app, which has no address
+  // bar. Hiding a harmless control protected nobody and stranded the one person who needed it.
   //
-  // `revealed` LATCHES: the first version of this hid the row the instant you unticked the box, so
-  // turning Director mode off made the control that turns it back on vanish under your cursor. It
-  // was recoverable (?director=1 again) but it read as a one-way door, which is its own bug. Once
-  // the row has been shown in this page session it stays shown, so unticking is plainly reversible
-  // — it only disappears on the NEXT load, by which point the choice was deliberate.
+  // So it is always visible now, with a line of text saying what it does. ?director=1 and the
+  // build-stamp taps still work, for anyone who already has them in muscle memory.
   // Boot already applied the unlock; this only mirrors it so the row reveals itself in the same
   // page load the link was followed in.
   const [urlUnlock] = React.useState(()=>applyDirectorUrlUnlock());
   React.useEffect(()=>{ if(urlUnlock && !on){ setOn(true); setNeedsReload(true); } }, [urlUnlock]);
-  const shownOnce = React.useRef(on || urlUnlock);
-  if(on || urlUnlock) shownOnce.current = true;
-  if(!shownOnce.current) return null;
   return (
     <div style={{marginTop:11,paddingTop:11,borderTop:`1px solid ${lightMode?"#eef2f7":"#13243d"}`}}>
       <label style={{display:"flex",alignItems:"center",gap:9,cursor:"pointer"}}>
@@ -24863,6 +24859,7 @@ function DirectorModeRow({ lightMode=false }) {
       <div style={{fontSize:11,color:lightMode?"#64748b":"#7a9bbf",lineHeight:1.5,marginTop:5}}>
         Load each manager's exported tracker file to see every campaign in one list, with who's running what.
         Their data is <b>read-only</b> — it's kept separate from your own campaigns and is never written back.
+        If no one has shared their file with you, there's nothing here to see.
       </div>
     </div>
   );
