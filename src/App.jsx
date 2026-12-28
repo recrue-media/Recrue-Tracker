@@ -205,6 +205,29 @@ function ownerMismatch(rec){
 // Is this manager already in the roll-up under a different spelling? Loading "Nash Carter" when
 // "Nash" is already stored would otherwise keep BOTH — and the org view would count that manager's
 // campaigns twice, which is exactly the kind of silent double-count that makes a roll-up untrustworthy.
+// Your own name, for roll-up purposes. Your campaigns are already in the org view LIVE (stamped by
+// mergedOrgCampaigns), so a backup of your own tracker adds nothing: the dedupe throws every row of
+// it away, and all it leaves behind is a freshness tag counting the age of a FILE while you look at
+// the live data it is a stale copy of. That read as "my backup is stale" when the backup was fine.
+function rollupSelfName(){
+  try{ return (localStorage.getItem(DIRECTOR_SELF_KEY) || localStorage.getItem(USER_NAME_KEY) || "").trim(); }
+  catch(e){ return ""; }
+}
+function isSelfInRollup(name){
+  const me = rollupSelfName();
+  return !!(me && name && samePerson(me, name));
+}
+// Drop a previously-loaded copy of your own tracker. Runs on load so an existing one clears itself
+// without the user having to work out why their own row says "5 days ago".
+function dropSelfFromTeam(team){
+  const out = {}; let dropped = null;
+  Object.keys(team||{}).forEach(k=>{
+    if(isSelfInRollup((team[k] && team[k].cm) || k)){ dropped = k; return; }
+    out[k] = team[k];
+  });
+  return { team: out, dropped };
+}
+
 function existingKeyForPerson(team, cm){
   const keys = Object.keys(team||{});
   if(keys.includes(cm)) return cm;                       // exact match replaces, as before
@@ -212,7 +235,16 @@ function existingKeyForPerson(team, cm){
 }
 
 function loadTeamData(){
-  try { const r = JSON.parse(localStorage.getItem(TEAM_DATA_KEY) || "{}"); return (r && typeof r==="object") ? r : {}; }
+  try {
+    const r = JSON.parse(localStorage.getItem(TEAM_DATA_KEY) || "{}");
+    if(!r || typeof r!=="object") return {};
+    // Self-heal: anyone who loaded their OWN backup before this was guarded still has it sitting in
+    // the roll-up, ageing, and would otherwise have to work out for themselves why their own row
+    // says "5 days ago" about campaigns they can see live. Drop it here, once, for every reader.
+    const { team, dropped } = dropSelfFromTeam(r);
+    if(dropped){ try{ localStorage.setItem(TEAM_DATA_KEY, JSON.stringify(team)); }catch(e){} }
+    return team;
+  }
   catch(e){ return {}; }
 }
 function saveTeamData(obj){
@@ -292,7 +324,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026b";
+const APP_VERSION = "12/28/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -16239,6 +16271,11 @@ function TeamRollupPanel({ onChange }) {
       who = m ? m[1].trim() : "";
     }
     if(!who){ setErr("Type the manager's name first, then choose their file — the file name doesn't say whose it is."); return; }
+    if(isSelfInRollup(who)){
+      setErr(`That's you — your own campaigns are already in the Org Overview, live and current. Loading a backup of your own tracker only adds a stale copy of what you're already looking at.`);
+      setPendingName("");
+      return;
+    }
     const text = await f.text();
     const res = ingestTeammateExport(text, who, f.name, f.lastModified);
     if(!res.ok){ setErr(res.error); return; }
@@ -16300,6 +16337,9 @@ function TeamRollupPanel({ onChange }) {
       const next = { ...teamRef.current };
       const mism = [];
       for(const hit of found){
+        // Your own subfolder is in the parent folder too. Loading it is pure noise — see
+        // rollupSelfName above — so skip it and say so rather than silently ignoring it.
+        if(isSelfInRollup(hit.cm)){ skipped.push({ cm: hit.cm, why: "that's you — your campaigns are already here, live" }); continue; }
         const text = await hit.file.text();
         const res = ingestTeammateExport(text, hit.cm, hit.file.name, hit.lastModified);
         if(!res.ok){ skipped.push({ cm: hit.cm, why: res.error }); continue; }
