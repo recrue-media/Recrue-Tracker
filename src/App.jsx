@@ -324,7 +324,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026d";
+const APP_VERSION = "12/28/2026e";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -1296,6 +1296,54 @@ const STATUS_CFG = {
   "close-to-goal": { label:"Close to Goal", color:"#2dd4bf", bg:"#0a1f1d" },
   "":              { label:"Pending",       color:"#a855f7", bg:"#150b22" },
 };
+// A status that isn't one of STATUS_CFG's own keys breaks everything testing c.status==="active"
+// — the Home counts, the stats tiles, the morning brief, the health score, the revenue roll-up —
+// while the campaign still LOOKS fine on screen, because the pacing list filters on the NEGATIVE
+// (!isStoppedStatus) and so lets an unrecognised value straight through. A converted or hand-edited
+// tracker that wrote "Active" instead of "active" is exactly how that happens, and nothing about it
+// looks wrong until someone notices a count reading zero. Fold any case or label variant back onto
+// the real key; leave a genuinely unknown value alone rather than guessing at it.
+function normalizeStatus(s){
+  if(typeof s !== "string") return "";
+  if(Object.prototype.hasOwnProperty.call(STATUS_CFG, s)) return s;        // already a real key ("" included)
+  const low = s.trim().toLowerCase();
+  if(Object.prototype.hasOwnProperty.call(STATUS_CFG, low)) return low;    // "Active" -> "active"
+  const byLabel = Object.keys(STATUS_CFG).find(k => STATUS_CFG[k].label.toLowerCase() === low);
+  return byLabel != null ? byLabel : s;                                    // "Pacing Ahead" -> "pacing-ahead"
+}
+// Every scalar on a campaign is stored as a STRING in this tracker — a goal is "250000", a cpm is
+// "12.50" — and only `id` is ever a number (confirmed across a full 150-campaign book). That is not a
+// style preference: the code calls .match(), .trim() and .replace() on these fields directly, guarding
+// only against undefined ((f.goal || "").match(...)), which a NUMBER sails straight past. So a single
+// numeric goal in an imported or converted file throws "(f.goal || "").match is not a function" the
+// moment the edit modal opens, and the whole app goes white. Coerce numbers back to strings on the way
+// in, leaving id — the one legitimately numeric field — alone.
+function normalizeCampaignTypes(c){
+  let changed = false; const out = {};
+  for(const k in c){
+    const v = c[k];
+    if(k !== "id" && typeof v === "number" && isFinite(v)){ out[k] = String(v); changed = true; }
+    else out[k] = v;
+  }
+  return changed ? out : c;
+}
+// One pass over a campaign list, applied wherever records enter the app from OUTSIDE (storage on boot,
+// and import) rather than deep in the render path, so a bad file is corrected once instead of being
+// re-checked on every draw.
+function normalizeCampaignRecords(list){
+  if(!Array.isArray(list)) return list;
+  let statusFixed = 0, typeFixed = 0;
+  const out = list.map(c=>{
+    if(!c || typeof c !== "object") return c;
+    let n = normalizeCampaignTypes(c);
+    if(n !== c) typeFixed++;
+    const st = normalizeStatus(n.status);
+    if(st !== n.status){ n = { ...n, status: st }; statusFixed++; }
+    return n;
+  });
+  if(statusFixed || typeFixed) console.log(`[Zeus] Normalised imported records — ${statusFixed} status value(s), ${typeFixed} campaign(s) with numeric fields coerced to strings.`);
+  return out;
+}
 // A "stopped" campaign — turned off OR temporarily paused. Both are NOT-delivering states, so they're
 // grouped together (out of the active pacing list, into the Off/Paused section, off for revenue).
 const isStoppedStatus = (s) => s === "off" || s === "paused";
@@ -27311,7 +27359,7 @@ function AppInner() {
   const COLS = 12;
   const { confirm, dialog, onResolve } = useConfirm();
 
-  const [campaigns, setCampaigns] = useState(()=>{ try { const s=localStorage.getItem(STORAGE_KEY); return s?JSON.parse(s):initialCampaigns; } catch { return initialCampaigns; } });
+  const [campaigns, setCampaigns] = useState(()=>{ try { const s=localStorage.getItem(STORAGE_KEY); return s?normalizeCampaignRecords(JSON.parse(s)):initialCampaigns; } catch { return initialCampaigns; } });
   const [reminders, setReminders] = useState(()=>{ try { const s=localStorage.getItem(REMINDERS_KEY); return s?JSON.parse(s):[]; } catch { return []; } });
   // ONE month-end P&L projection for the WHOLE app — the Revenue-tab chart AND the Home "on pace for" tile
   // both read THIS same value, so their projected-profit numbers can't disagree (the user hit repeated
@@ -29258,8 +29306,8 @@ function AppInner() {
           usedIds.add(String(id));
           return (c && id === c.id) ? c : { ...c, id };
         };
-        const importCampaigns = p.campaigns.map(dedupeId);
-        const importArchive   = archiveData.map(dedupeId);
+        const importCampaigns = normalizeCampaignRecords(p.campaigns.map(dedupeId));
+        const importArchive   = normalizeCampaignRecords(archiveData.map(dedupeId));
         if (reidCount > 0) console.log(`[Zeus] Import de-collided ${reidCount} duplicate id(s) — assigned fresh unique ids to the later copies.`);
 
         const summary = [
