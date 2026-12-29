@@ -199,7 +199,13 @@ function cmColorMap(names, light){
 function ownerMismatch(rec){
   const claim = rec && rec.ownerClaim, filed = rec && rec.cm;
   if(!claim || !filed) return null;
-  return samePerson(claim, filed) ? null : { claim, filed };
+  if(samePerson(claim, filed)) return null;
+  // A spelling already recorded for this person is not a misfile. Without this, pinning a label
+  // ("Zachary Bohac") would make every later file of theirs — which still says "Zack" — raise a
+  // whose-tracker-is-this warning, and a warning that fires on the normal path stops being read.
+  const aliases = (rec && rec.aliases) || [];
+  if(aliases.some(a => a && (a === claim || samePerson(a, claim)))) return null;
+  return { claim, filed };
 }
 
 // Is this manager already in the roll-up under a different spelling? Loading "Nash Carter" when
@@ -228,10 +234,39 @@ function dropSelfFromTeam(team){
   return { team: out, dropped };
 }
 
+// Where a freshly-read export should be filed, and what the entry should remember.
+// Default stays "the newest file's name wins", so a wrong label self-corrects the next time that
+// manager sends a file. But once the Director has PINNED a label by renaming the row, that label
+// sticks and the file's own spelling is only remembered as an alias — otherwise the next drop would
+// silently undo the rename.
+function placeTeamRecord(team, record){
+  const dupe = existingKeyForPerson(team, record.cm);
+  const prev = dupe ? team[dupe] : null;
+  const pinned = !!(prev && prev.pinned);
+  const key = pinned ? dupe : record.cm;
+  const aliases = Array.from(new Set([
+    ...((prev && prev.aliases) || []),
+    ...(dupe && dupe !== key ? [dupe] : []),
+    ...(record.cm !== key ? [record.cm] : []),
+    // NOT record.ownerClaim. Recording whatever a file claims would make every misfile
+    // instantly "a known spelling of this person" and silence the warning that exists to
+    // catch it. Spellings are learned from a deliberate rename, or from a dedupe that
+    // samePerson already vouched for — never from the file being loaded right now.
+  ].filter(Boolean)));
+  return { key, dupe, entry: { ...record, cm: key, pinned, aliases } };
+}
+
 function existingKeyForPerson(team, cm){
   const keys = Object.keys(team||{});
   if(keys.includes(cm)) return cm;                       // exact match replaces, as before
-  return keys.find(k => samePerson((team[k] && team[k].cm) || k, cm)) || null;
+  const hit = keys.find(k => samePerson((team[k] && team[k].cm) || k, cm));
+  if(hit) return hit;
+  // Fall back to remembered spellings. samePerson only links names that SHARE a first name, so
+  // "Zack" and "Zachary Bohac" read as two different people — and the same CM renaming themselves
+  // would quietly become a second manager with their whole book counted twice in the org total.
+  // Once a label has been pinned, every spelling seen since is kept as an alias so later files
+  // land on the same person.
+  return keys.find(k => ((team[k] && team[k].aliases) || []).some(a => a && (a === cm || samePerson(a, cm)))) || null;
 }
 
 function loadTeamData(){
@@ -341,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/29/2026b";
+const APP_VERSION = "12/29/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -15660,7 +15695,7 @@ const catColor = (cat) => {
 // CM picker for the Org Overview — assign a Campaign Manager, and manage the shared list INLINE via + / −
 // right in the dropdown (no separate button). Uses a fixed-position popover so it isn't clipped by the
 // matrix's scroll container.
-function CmPicker({ value, options, onSelect, onAdd, onRemove, color=null }) {
+function CmPicker({ value, options, onSelect, onAdd, onRemove, removable=null, color=null }) {
   const [open, setOpen] = React.useState(false);
   const [pos, setPos]   = React.useState(null);
   const [draft, setDraft] = React.useState("");
@@ -15694,7 +15729,7 @@ function CmPicker({ value, options, onSelect, onAdd, onRemove, color=null }) {
             <div key={cm} style={{display:"flex",alignItems:"center",gap:6,padding:"4px 6px 4px 9px",borderRadius:5}}
               onMouseEnter={e=>e.currentTarget.style.background=_lm?"#f1f5f9":"#0a2540"} onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
               <span onClick={()=>{ onSelect(cm); setOpen(false); }} style={{flex:1,fontSize:12,fontWeight:value===cm?800:600,color:value===cm?cyan:txt,cursor:"pointer",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{value===cm?"✓ ":""}{cm}</span>
-              <button onClick={()=>onRemove(cm)} title={`Remove ${cm}`} style={{background:"none",border:`1px solid ${bd}`,color:"#ef4444",fontSize:13,lineHeight:1,cursor:"pointer",padding:"0 6px",borderRadius:4,fontWeight:800}}>−</button>
+              {(!removable || removable.includes(cm)) && <button onClick={()=>onRemove(cm)} title={`Remove ${cm}`} style={{background:"none",border:`1px solid ${bd}`,color:"#ef4444",fontSize:13,lineHeight:1,cursor:"pointer",padding:"0 6px",borderRadius:4,fontWeight:800}}>−</button>}
             </div>
           ))}
           <div style={{display:"flex",gap:5,alignItems:"center",padding:"6px 4px 3px",borderTop:`1px solid ${bd}`,marginTop:3}}>
@@ -15937,6 +15972,27 @@ function OrgMatrixView({ campaigns=[] }) {
   // Colours are drawn from every manager who could appear in the column — the ones with campaigns
   // here AND the ones in the roster — so hand-assigning a row to someone doesn't leave it grey.
   const cmHue = React.useMemo(()=> cmColorMap([...cmChoices, ...(cmList||[])], _lm), [cmChoices, cmList, _lm]);
+  // What the CAMPAIGN MGR dropdown offers. cmList alone is the roster you typed by hand, which
+  // left the picker showing only yourself even with a teammate's whole book loaded and visibly
+  // labelled in the column next to it — so reassigning a campaign to a real CM was impossible
+  // without retyping their name. Anyone who already owns rows here is a valid choice.
+  const cmPickList = React.useMemo(()=>{
+    const out = [];
+    const add = (raw)=>{
+      const t = String(raw||"").trim();
+      if(!t || t.includes(" + ")) return;                 // "A + B" is a shared row, not a person
+      // Collapse spellings of one person. "Austin" (typed into the roster) and "Austin Gagan"
+      // (what the rows actually carry) are the same human, and offering both invites assigning
+      // half the book to each — which reads downstream as two managers.
+      if(out.some(x => x === t || samePerson(x, t))) return;
+      out.push(t);
+    };
+    // Data spellings first: they are what rows already carry and what the manager filter matches,
+    // so when the two disagree the picker should hand you the one that lines up.
+    (cmChoices||[]).forEach(add);
+    (cmList||[]).forEach(add);
+    return out.sort((a,b)=>a.localeCompare(b));
+  }, [cmList, cmChoices]);
 
   const ql = q.trim().toLowerCase();
   // `_cm` is in the haystack too: with several managers loaded this view is mostly "show me one
@@ -16268,7 +16324,7 @@ tr.grp td{background:#eef2ff;font-size:10.5px;color:#3730a3;} .foot{margin-top:1
                             <span title={`Two managers show campaigns for this client: ${[...g.cms].join(", ")}. Either it's genuinely shared, or it was set up twice — worth a check. Pick one below to settle it.`}
                               style={{fontSize:10,fontWeight:800,color:_lm?"#b45309":"#fbbf24",marginRight:5,cursor:"help"}}>⚠</span>
                           )}
-                          <CmPicker value={cmOf(g, metaOf(nk))} options={cmList} color={cmHue[cmOf(g, metaOf(nk))]||null}
+                          <CmPicker value={cmOf(g, metaOf(nk))} options={cmPickList} removable={cmList} color={cmHue[cmOf(g, metaOf(nk))]||null}
                             onSelect={(v)=>setMeta(nk,"cm",v)} onAdd={addCm} onRemove={removeCm}/>
                         </td>
                         {platforms.map(p=>(
@@ -16438,16 +16494,16 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
       // Warn, don't block: the file may legitimately be filed under a different label than the name
       // its owner typed. But say so loudly, because silently filing Jordan's tracker under Nash would
       // put Jordan's whole book of business under the wrong manager in the roll-up.
-      const mm = ownerMismatch(res.record);
-      setErr(mm
-        ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.`
-        : `✓ Loaded ${res.record.cm} — ${(res.record.campaigns||[]).length} campaigns (filed by ${source}).`);
-      setPendingName("");
       // Replace the same person stored under a different spelling instead of adding a second entry.
       const base = { ...teamRef.current };
-      const dupe = existingKeyForPerson(base, res.record.cm);
-      if(dupe && dupe !== res.record.cm) delete base[dupe];
-      commit({ ...base, [res.record.cm]: res.record });
+      const placed = placeTeamRecord(base, res.record);
+      const mm = ownerMismatch(placed.entry);
+      setErr(mm
+        ? `⚠ Loaded — but this file says it's ${mm.claim}'s tracker, and you filed it under ${mm.filed}. If that's wrong, remove it and load it again under the right name.`
+        : `✓ Loaded ${placed.key} — ${(res.record.campaigns||[]).length} campaigns (filed by ${source}).`);
+      setPendingName("");
+      if(placed.dupe && placed.dupe !== placed.key) delete base[placed.dupe];
+      commit({ ...base, [placed.key]: placed.entry });
     } catch(e){
       setErr("Couldn't read that file: "+(e.message||e.name));
     } finally { setScanning(false); }
@@ -16458,6 +16514,22 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
     await loadTrackerFile(f, pendingName);
   };
   const drop = (cm)=>{ const n={...teamRef.current}; delete n[cm]; commit(n); };
+  // Pin a display name. The label a manager shows up under is whatever THEY typed into their own
+  // tracker, so it changes whenever they edit it — and a change of first name ("Zack" to "Zachary")
+  // reads as a different person entirely, which would put their whole book in the roll-up twice.
+  // Renaming here fixes the label and remembers every spelling seen so far, so later files from
+  // them keep landing on the same row.
+  const rename = (cm)=>{
+    const next = (window.prompt("Show this manager as:", cm) || "").trim();
+    if(!next || next === cm) return;
+    const n = {...teamRef.current};
+    const rec = n[cm]; if(!rec) return;
+    if(n[next]){ window.alert("There's already a manager called " + next + "."); return; }
+    const aliases = Array.from(new Set([...(rec.aliases||[]), cm, rec.ownerClaim].filter(a=>a && a!==next)));
+    delete n[cm];
+    n[next] = { ...rec, cm: next, pinned: true, aliases };
+    commit(n);
+  };
 
   // ── Team folder: grant the parent once, then every manager refreshes in one click ──────────
   const [folderName, setFolderName] = React.useState("");
@@ -16508,14 +16580,15 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
         const text = await hit.file.text();
         const res = ingestTeammateExport(text, hit.cm, hit.file.name, hit.lastModified);
         if(!res.ok){ skipped.push({ cm: hit.cm, why: res.error }); continue; }
-        const mm = ownerMismatch(res.record);
+        const placedEarly = placeTeamRecord(next, res.record);
+        const mm = ownerMismatch(placedEarly.entry);
         if(mm) mism.push(`${mm.filed}'s folder holds ${mm.claim}'s tracker`);
         // Folder name wins as the label, and supersedes the same person stored under another
         // spelling — otherwise a hand-loaded "Nash Carter" and a folder named "Nash" would both
         // sit in the roll-up and that manager's campaigns would be counted twice.
-        const dupe = existingKeyForPerson(next, res.record.cm);
-        if(dupe && dupe !== res.record.cm) delete next[dupe];
-        next[res.record.cm] = res.record;
+        const placed = placedEarly;
+        if(placed.dupe && placed.dupe !== placed.key) delete next[placed.dupe];
+        next[placed.key] = placed.entry;
       }
       commit(next);
       const parts = [`Loaded ${found.length} manager${found.length!==1?"s":""} from ${h.name}`];
@@ -16541,6 +16614,8 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
   // the highlight flicker off while the file is still over the panel.
   const dragDepth = React.useRef(0);
   const [dragOver, setDragOver] = React.useState(false);
+  const [loadOpen, setLoadOpen] = React.useState(null);   // null = closed · {cm} = open, cm set when refreshing one manager
+  const [modalDrag, setModalDrag] = React.useState(false);
   const onDragEnter = (e)=>{ if(!(e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes("Files"))) return;
     e.preventDefault(); dragDepth.current++; setDragOver(true); };
   const onDragOver  = (e)=>{ if(e.dataTransfer&&Array.from(e.dataTransfer.types||[]).includes("Files")) e.preventDefault(); };
@@ -16568,16 +16643,60 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
         {stale.length>0 && <span style={{fontSize:10.5,fontWeight:800,color:"#ef4444",background:_l?"#fee2e2":"#3b1418",
           padding:"2px 7px",borderRadius:999}}>⚠ {stale.length} stale</span>}
         <span style={{flex:1}}/>
-        <input value={pendingName} onChange={e=>setPendingName(e.target.value)} placeholder="Manager's name"
-          style={{width:150,padding:"5px 8px",fontSize:11.5,borderRadius:6,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
-            background:_l?"#fff":"#0e1a2e",color:_l?"#0f172a":"#e2e8f0"}}/>
-        <button onClick={()=>pickFile(pendingName)} style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,
+        {/* The panel itself is still a drop target — dragging straight onto it is the fast path, and
+            takes several managers at once. The button opens the same drop box the Import flow uses,
+            for anyone who'd rather click than drag. */}
+        <button onClick={()=>setLoadOpen({cm:null})} style={{padding:"5px 11px",fontSize:11.5,fontWeight:700,borderRadius:6,
           border:"none",cursor:"pointer",background:_l?"#dbeafe":"#0a2540",color:_l?"#1d4ed8":"#00d9ff"}}>+ Load a tracker file</button>
-        {/* The whole panel has been a drop target all along, but nothing on screen said so, so the
-            button was the only path anyone could find. Several managers can be dropped at once —
-            each file names its own manager — which the button can't match. */}
         <span style={{fontSize:11,color:_l?"#94a3b8":"#5a7da3",whiteSpace:"nowrap"}}>or drag files here</span>
         <input ref={fileRef} type="file" accept=".json,application/json" onChange={onFile} style={{display:"none"}}/>
+      {loadOpen && (
+        <div onClick={()=>{ setLoadOpen(null); setModalDrag(false); }}
+          onDragEnter={e=>e.stopPropagation()} onDragOver={e=>{ e.preventDefault(); e.stopPropagation(); }}
+          onDrop={e=>{ e.preventDefault(); e.stopPropagation(); }}
+          style={{position:"fixed",inset:0,background:"rgba(0,0,0,.7)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:200}}>
+          <div onClick={e=>e.stopPropagation()}
+            style={{background:_l?"#ffffff":"#0e1a2e",border:`1px solid ${_l?"#e2e8f0":"#1e293b"}`,borderRadius:14,width:"min(540px,92vw)",padding:18}}>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}}>
+              <span style={{fontSize:15,fontWeight:800,color:_l?"#1d4ed8":"#00d9ff"}}>
+                {loadOpen.cm ? `↻ Refresh ${loadOpen.cm}` : "👥 Load a manager's tracker"}
+              </span>
+              <button onClick={()=>{ setLoadOpen(null); setModalDrag(false); }}
+                style={{background:"none",border:"none",color:_l?"#94a3b8":"#4d6e8a",fontSize:18,cursor:"pointer",lineHeight:1}}>×</button>
+            </div>
+            <label
+              onDragOver={e=>{ e.preventDefault(); e.stopPropagation(); setModalDrag(true); }}
+              onDragLeave={()=>setModalDrag(false)}
+              onDrop={async e=>{ e.preventDefault(); e.stopPropagation(); setModalDrag(false);
+                const fs=[...(e.dataTransfer.files||[])]; if(!fs.length) return;
+                const forCm = loadOpen.cm; setLoadOpen(null);
+                for(const f of fs) await loadTrackerFile(f, forCm || (fs.length===1 ? pendingName : "")); }}
+              style={{display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:9,padding:"42px 20px",cursor:"pointer",
+                border:`2px dashed ${modalDrag?"#00c896":(_l?"#93c5fd":"#1e4e6b")}`,borderRadius:12,
+                background:modalDrag?(_l?"#dcfce7":"#00200f"):(_l?"#f8fafc":"#081426"),transition:"background .12s,border-color .12s"}}>
+              <span style={{fontSize:34,lineHeight:1}}>👥</span>
+              <span style={{fontSize:14,fontWeight:700,color:_l?"#1d4ed8":"#00d9ff"}}>
+                {loadOpen.cm ? `Drop ${loadOpen.cm}'s newest export here` : "Drag & drop a manager's JSON here"}
+              </span>
+              <span style={{fontSize:11.5,color:_l?"#64748b":"#7a9bbf"}}>
+                {loadOpen.cm ? "or click to browse — replaces the copy you have of their tracker"
+                             : "or click to browse — several at once is fine, each file names its own manager"}
+              </span>
+              <input type="file" accept=".json,application/json" multiple style={{display:"none"}}
+                onChange={async e=>{ const fs=[...(e.target.files||[])]; e.target.value=""; if(!fs.length) return;
+                  const forCm = loadOpen.cm; setLoadOpen(null);
+                  for(const f of fs) await loadTrackerFile(f, forCm || (fs.length===1 ? pendingName : "")); }}/>
+            </label>
+            {/* Only needed for a file that doesn't say whose it is — a normal export stamps itself.
+                Refreshing one manager already knows who it's for, so the box would just be noise. */}
+            {!loadOpen.cm && <div style={{display:"flex",alignItems:"center",gap:8,marginTop:12}}>
+              <input value={pendingName} onChange={e=>setPendingName(e.target.value)} placeholder="Manager's name (only if the file doesn't say)"
+                style={{flex:1,padding:"7px 9px",fontSize:12,borderRadius:7,border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,
+                  background:_l?"#fff":"#0b1628",color:_l?"#0f172a":"#e2e8f0"}}/>
+            </div>}
+          </div>
+        </div>
+      )}
       </div>
       {/* The folder row is the one that scales. Picking files by hand is the fallback for a one-off
           or a browser without folder access — this is the everyday path: grant the shared Drive
@@ -16636,7 +16755,12 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
                 {/* The dot stays freshness (green/amber/red) — that's the thing you must not miss.
                     The NAME carries the manager's own colour, matching the Org Overview column. */}
                 <span style={{width:9,height:9,borderRadius:999,background:tone.c,flexShrink:0}}/>
-                <span style={{fontWeight:700,minWidth:120,color:hue[r.cm]||undefined}}>{r.cm}</span>
+                <span style={{fontWeight:700,minWidth:120,color:hue[r.cm]||undefined,display:"inline-flex",alignItems:"center",gap:5}}>
+                  {r.cm}
+                  <button onClick={()=>rename(r.cm)} title={"Rename — pins this label so it stops changing when " + r.cm + " edits their own name"}
+                    style={{background:"none",border:"none",color:_l?"#64748b":"#7a9bbf",fontSize:10,cursor:"pointer",padding:0,lineHeight:1,opacity:.6}}>✎</button>
+                  {r.pinned && <span title="Name pinned — later files keep this label" style={{fontSize:9,opacity:.75}}>📌</span>}
+                </span>
                 <span style={{color:_l?"#64748b":"#7a9bbf",minWidth:160}}>
                   {(r.campaigns||[]).length.toLocaleString()} campaigns
                   {(()=>{ const nw=addedWithin(r.campaigns,7); return (
@@ -16648,8 +16772,8 @@ function TeamRollupPanel({ onChange, ownCampaigns=[], ownName="" }) {
                 <span title={`Their data is from ${fmtDate((r.exportedAt||"").slice(0,10))} — ${tone.t}. You loaded it ${teamFreshness({exportedAt:r.loadedAt}, now).label}.`}
                   style={{color:tone.c,fontWeight:700,minWidth:92}}>{f.label}</span>
                 <span style={{flex:1}}/>
-                <button onClick={()=>pickFile(r.cm)} disabled={scanning}
-                  title={scanning?"Reading a file\u2026":"Load their newest export over this one"}
+                <button onClick={()=>setLoadOpen({cm:r.cm})} disabled={scanning}
+                  title={scanning?"Reading a file\u2026":`Drop ${r.cm}'s newest export over this one`}
                   style={{padding:"2px 8px",fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:scanning?"default":"pointer",
                     background:_l?"#e2e8f0":"#13243d",color:scanning?(_l?"#94a3b8":"#4d6e8a"):(_l?"#475569":"#9fb8b5")}}>{scanning?"\u27f3 Reading\u2026":"\u21bb Refresh"}</button>
                 <button onClick={()=>drop(r.cm)} title="Remove this manager's data from your roll-up (does not touch their tracker)"
@@ -18366,6 +18490,134 @@ function CampaignPicker({ value, options, searchOptions, archivedIds, onPick, on
   );
 }
 
+// ══ WHERE IS THIS MAPPED? ════════════════════════════════════════════════════
+// Quick Check-in remembers "this file row belongs to that campaign" so it stops asking. When one
+// of those memories is WRONG the delivery lands on the wrong campaign silently, and until now
+// there was no way to see the memory at all: you could tell a number was off but not find which
+// line was feeding it, so you couldn't move it. This reads the memory both ways — search a
+// platform line to see which campaign it feeds, or search a campaign to see everything feeding it.
+//
+// The stored key encodes the source and the line; the value carries the campaign. Keys come in a
+// few shapes (compound TradeDesk adv+camp, Meta account, plain per-name), so the line is parsed
+// out of the key rather than assumed to be a field.
+function describeMappingKey(key){
+  const parts = String(key||"").split("||");
+  const source = parts[0] || "";
+  const bits = [];
+  parts.slice(1).forEach(p=>{
+    const i = p.indexOf(":");
+    const tag = i>0 ? p.slice(0,i) : "";
+    const val = i>0 ? p.slice(i+1) : p;
+    const label = tag==="adv" ? "advertiser" : tag==="acc" ? "account" : tag==="camp" ? "campaign" : tag;
+    bits.push(label ? `${label}: ${val}` : val);
+  });
+  return { source, line: bits.length ? bits.join(" · ") : (parts[1]||key) };
+}
+
+function MappingAudit({ campaigns=[], archive=[], onClose, lightMode }){
+  const _l = lightMode;
+  const [q, setQ] = React.useState("");
+  const [maps, setMaps] = React.useState(()=>{ try{ return JSON.parse(localStorage.getItem(CSV_MAPPINGS_KEY)||"{}"); }catch{ return {}; } });
+  const [note, setNote] = React.useState("");
+
+  const write = (next)=>{ setMaps(next); try{ localStorage.setItem(CSV_MAPPINGS_KEY, JSON.stringify(next)); }catch{} };
+
+  // A mapping whose campaign no longer exists is the other silent failure: the row keeps matching,
+  // the delivery goes nowhere, and the check-in never asks again. Flag those even with no search.
+  const byId = React.useMemo(()=>{
+    const m = new Map();
+    [...(campaigns||[]), ...(archive||[])].forEach(c=>{ if(c && c.id!=null) m.set(String(c.id), c); });
+    return m;
+  }, [campaigns, archive]);
+
+  const rows = React.useMemo(()=>{
+    const term = q.trim().toLowerCase();
+    const out = [];
+    Object.entries(maps||{}).forEach(([key, v])=>{
+      if(!v || typeof v !== "object") return;
+      const d = describeMappingKey(key);
+      const campName = String(v.campName||"");
+      const live = byId.get(String(v.campId));
+      const dead = !live;
+      const renamed = !!live && String(live.campaignName||"") !== campName;
+      const hay = `${key} ${campName} ${live?live.campaignName:""}`.toLowerCase();
+      // Every term must appear somewhere, so "paul masse display" narrows instead of widening.
+      if(term && !term.split(/\s+/).filter(Boolean).every(t=>hay.includes(t))) return;
+      out.push({ key, source:d.source, line:d.line, campName, campId:v.campId,
+                 learnedAt:v.learnedAt||"", dead, renamed, liveName: live?String(live.campaignName||""):"" });
+    });
+    // Broken first — they are the ones costing you numbers — then by platform, then by line.
+    out.sort((a,b)=> (b.dead-a.dead) || (b.renamed-a.renamed) || a.source.localeCompare(b.source) || a.line.localeCompare(b.line));
+    return out;
+  }, [maps, q, byId]);
+
+  const total = Object.keys(maps||{}).length;
+  const broken = rows.filter(r=>r.dead).length;
+  const cellS = {fontSize:11.5,color:_l?"#0f172a":"#d8eaf8",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"};
+
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.7)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:400}}>
+      <div onClick={e=>e.stopPropagation()}
+        style={{background:_l?"#ffffff":"#0e1a2e",border:`1px solid ${_l?"#e2e8f0":"#1e293b"}`,borderRadius:14,
+          width:"min(900px,94vw)",maxHeight:"86vh",display:"flex",flexDirection:"column",padding:16}}>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:10}}>
+          <span style={{fontSize:15,fontWeight:800,color:_l?"#0369a1":"#00d9ff"}}>🔗 Where's this mapped?</span>
+          <span style={{fontSize:11,color:_l?"#64748b":"#7a9bbf"}}>
+            {total} remembered {total===1?"line":"lines"}
+            {broken>0 && <b style={{color:"#ef4444"}}>{` · ${broken} pointing at a campaign that's gone`}</b>}
+          </span>
+          <span style={{flex:1}}/>
+          <button onClick={onClose} style={{background:"none",border:"none",color:_l?"#94a3b8":"#4d6e8a",fontSize:18,cursor:"pointer",lineHeight:1}}>×</button>
+        </div>
+
+        <input autoFocus value={q} onChange={e=>setQ(e.target.value)}
+          placeholder="Search either side — a platform line name, or one of your campaigns"
+          style={{padding:"8px 11px",fontSize:12.5,borderRadius:8,marginBottom:4,
+            border:`1px solid ${_l?"#cbd5e1":"#1e3a5f"}`,background:_l?"#fff":"#0b1628",color:_l?"#0f172a":"#e2e8f0"}}/>
+        <div style={{fontSize:10.5,color:_l?"#94a3b8":"#5a7da3",marginBottom:9}}>
+          Showing {rows.length} of {total}. Forgetting a line makes the next check-in ask you where it goes.
+        </div>
+
+        <div style={{overflowY:"auto",border:`1px solid ${_l?"#eef2f7":"#13243d"}`,borderRadius:9}}>
+          {rows.length===0 ? (
+            <div style={{padding:"26px 14px",textAlign:"center",fontSize:12,color:_l?"#94a3b8":"#5a7da3"}}>
+              {total===0 ? "Nothing remembered yet — mappings are saved as you confirm them in a check-in."
+                         : "No line or campaign matches that."}
+            </div>
+          ) : rows.map(r=>(
+            <div key={r.key} style={{display:"grid",gridTemplateColumns:"96px minmax(0,1.25fr) 18px minmax(0,1fr) 74px",
+              gap:9,alignItems:"center",padding:"7px 10px",borderBottom:`1px solid ${_l?"#f1f5f9":"#101e33"}`,
+              background: r.dead ? (_l?"#fef2f2":"#2a0e12") : "transparent"}}>
+              <span style={{...cellS,fontSize:10.5,fontWeight:700,color:_l?"#64748b":"#7a9bbf"}}>{r.source}</span>
+              <span style={cellS} title={r.line}>{r.line}</span>
+              <span style={{fontSize:11,color:_l?"#94a3b8":"#4d6e8a"}}>→</span>
+              <span style={cellS} title={r.liveName||r.campName}>
+                {r.dead
+                  ? <b style={{color:"#ef4444"}}>{`${r.campName||"(unnamed)"} — gone`}</b>
+                  : <>{r.liveName||r.campName}{r.renamed && <i style={{fontSize:10,color:_l?"#b45309":"#fbbf24"}}>{` (was "${r.campName}")`}</i>}</>}
+              </span>
+              <button onClick={()=>{ const n={...maps}; delete n[r.key]; write(n); setNote(`Forgot "${r.line}" — the next check-in will ask where it goes.`); }}
+                title="Forget this mapping — the next check-in will ask you where that line belongs"
+                style={{fontSize:10.5,fontWeight:700,borderRadius:5,border:"none",cursor:"pointer",padding:"3px 7px",
+                  background:_l?"#fee2e2":"#2a0a0a",color:_l?"#dc2626":"#f87171"}}>Forget</button>
+            </div>
+          ))}
+        </div>
+
+        {note && <div style={{marginTop:9,fontSize:11.5,color:_l?"#0369a1":"#00d9ff"}}>{note}</div>}
+        {broken>0 && (
+          <button onClick={()=>{ const n={...maps}; rows.filter(r=>r.dead).forEach(r=>{ delete n[r.key]; }); write(n);
+                   setNote(`Forgot ${broken} mapping${broken===1?"":"s"} whose campaign no longer exists.`); }}
+            style={{marginTop:10,alignSelf:"flex-start",fontSize:11.5,fontWeight:700,borderRadius:7,border:"none",cursor:"pointer",
+              padding:"6px 12px",background:_l?"#fee2e2":"#2a0a0a",color:_l?"#dc2626":"#f87171"}}>
+            Forget the {broken} pointing at a campaign that's gone
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampaigns, onClose, autoLoadFile=null, onAutoLoadConsumed=()=>{} }) {
   // autoLoadFile: a File handed in by the email-inbox flow — processed once through the normal drop
   // handler (so it goes through the same review/apply gate), then reported consumed to the parent.
@@ -18575,6 +18827,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   const [drafts,       setDrafts]       = React.useState({});
   const [view,         setView]         = React.useState("split"); // "split" | "manual"
 
+  const [showMapAudit, setShowMapAudit] = React.useState(false);
   const [savedMappings, setSavedMappings] = React.useState(()=>{
     try{ return JSON.parse(localStorage.getItem(CSV_MAPPINGS_KEY)||"{}"); } catch{ return {}; }
   });
@@ -20731,6 +20984,8 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   const manualCamps = selectedCamps.length>0?selectedCamps:activeCamps;
 
   return (
+   <>
+    {showMapAudit && <MappingAudit campaigns={campaigns} archive={archive} lightMode={_lm} onClose={()=>setShowMapAudit(false)}/>}
     <div style={{background:_lm?"#ffffff":"#07101c",border:`1px solid ${_lm?"#e2e8f0":"#00c89640"}`,borderRadius:10,marginBottom:14,overflow:"hidden"}}>
       {/* ── Header bar ── two rows: controls on top, the platform filter on its own full-width row so the
           vendor groups can wrap onto multiple lines as more tactics get added. */}
@@ -20748,6 +21003,12 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
           <input value={qciSearch} onChange={e=>setQciSearch(e.target.value)}
             placeholder="Search campaigns…"
             style={{background:_lm?"#ffffff":"#0a1628",border:`1px solid ${_lm?"#e2e8f0":"#1e293b"}`,borderRadius:6,padding:"4px 10px",color:_lm?"#0f172a":"#d8eaf8",fontSize:12,outline:"none",width:180,flexShrink:0}}/>
+
+          {/* Reading the name memory. Searching campaigns above finds a campaign; this finds where a
+              PLATFORM LINE went — the thing you need when delivery landed on the wrong campaign. */}
+          <button onClick={()=>setShowMapAudit(true)} title="See where each platform line is mapped — and fix one that went to the wrong campaign"
+            style={{flexShrink:0,fontSize:11,fontWeight:700,borderRadius:6,border:`1px solid ${_lm?"#bae6fd":"#0e7490"}`,cursor:"pointer",
+              padding:"4px 9px",background:_lm?"#e0f2fe":"#07293b",color:_lm?"#0369a1":"#7dd3fc"}}>🔗 Mapped where?</button>
 
           <div style={{display:"flex",gap:5,flexShrink:0}}>
             {btn(`+ Visible (${visibleCamps.length})`,()=>setSelected(s=>{const n=new Set(s);visibleCamps.forEach(c=>n.add(c.id));return n;}))}
@@ -21571,6 +21832,7 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         <span style={{fontSize:10,color:_lm?"#94a3b8":"#3d5a72"}}>Supports FB CSV · Snapchat XLSX/CSV · any generic CSV with Campaign Name + metrics columns · CTR auto-computed from clicks ÷ impressions</span>
       </div>
     </div>
+   </>
   );
 }
 
