@@ -341,7 +341,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/29/2026a";
+const APP_VERSION = "12/29/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -900,9 +900,9 @@ function severePacing(pacing){
 // Trouble REASON taxonomy — drives the "filter by issue" chips under the Pacing Trouble button. Each
 // troubled campaign carries one or more of these keys (see troubleReasonsFor in PacingDashboard). Order =
 // display order; label = chip text; color = chip accent (matches the KPI conventions used elsewhere).
-const TROUBLE_REASON_ORDER  = ["pace","ctr","cpm","vcr","goalhit","freq","rate","dark"];
-const TROUBLE_REASON_LABEL  = { pace:"Pacing", ctr:"CTR", cpm:"CPM", vcr:"Completion", goalhit:"Hit goal early", freq:"Frequency", rate:"No rate", dark:"Went dark" };
-const TROUBLE_REASON_COLOR  = { pace:"#ef4444", ctr:"#f59e0b", cpm:"#f97316", vcr:"#a855f7", goalhit:"#00d48a", freq:"#eab308", rate:"#ef4444", dark:"#ef4444" };
+const TROUBLE_REASON_ORDER  = ["pace","ctr","cpm","vcr","dragline","goalhit","freq","rate","dark"];
+const TROUBLE_REASON_LABEL  = { pace:"Pacing", ctr:"CTR", cpm:"CPM", vcr:"Completion", dragline:"Weak line", goalhit:"Hit goal early", freq:"Frequency", rate:"No rate", dark:"Went dark" };
+const TROUBLE_REASON_COLOR  = { pace:"#ef4444", ctr:"#f59e0b", cpm:"#f97316", vcr:"#a855f7", dragline:"#fbbf24", goalhit:"#00d48a", freq:"#eab308", rate:"#ef4444", dark:"#ef4444" };
 function loadCustomPlatforms() { try{const s=localStorage.getItem(CUSTOM_PLATFORMS_KEY);return s?JSON.parse(s):{platforms:[],colors:{}}}catch{return{platforms:[],colors:{}}}}
 function saveCustomPlatforms(d){try{localStorage.setItem(CUSTOM_PLATFORMS_KEY,JSON.stringify(d))}catch(e){}}
 // ALL_PLATFORMS stays as a live array that includes custom additions
@@ -1019,6 +1019,61 @@ function addedWithin(list, days){
   let n = 0;
   (list||[]).forEach(c=>{ const t = addedAt(c); if(t && t >= cut) n++; });
   return n;
+}
+
+// The per-line breakdown for a campaign, wherever the importer filed it. This is the same field
+// scan the Pacing row does for its disclosure widget, pulled out so the LIST-level checks can see
+// individual ad sets without the row being expanded — which is the whole point: a campaign's
+// roll-up can look healthy while one line inside it is dead.
+function breakdownOfCampaign(c){
+  const fields = ["metaSnapshots","ttdSnapshots","dspSnapshots","googleSnapshots","snapSnapshots"];
+  for(const f of fields){
+    const src = c && c[f];
+    if(!src) continue;
+    for(const k of ["mtd","last30","yesterday"]){
+      const b = src[k] && src[k].breakdown;
+      if(b && b.length >= 1) return b;
+    }
+  }
+  return null;
+}
+
+// The worst line inside a campaign that its siblings are badly outperforming, or null.
+//
+// Why a RATIO between siblings and never an absolute CTR floor: CTR norms differ wildly by platform
+// — 0.05% is meaningless on CTV, normal-ish on display, catastrophic on Meta — so any fixed
+// threshold is wrong somewhere. Lines in one campaign share a platform, client and time window, so
+// comparing them to each other is self-normalising and needs no per-platform tuning.
+//
+// The case this exists for: 11,124 impr at 0.05% CTR next to 10,151 at 2.79% averages out to a
+// respectable 1.36% campaign CTR, so every number shown at campaign level looked fine while over
+// HALF the delivery went to a dead line.
+function draggingLineOf(c){
+  const bd = breakdownOfCampaign(c);
+  if(!bd || bd.length < 2) return null;                  // nothing to compare against
+  const num = v => { const n = Number(v); return isFinite(n) ? n : 0; };
+  const tot = bd.reduce((t,b)=>t+num(b.impressions), 0);
+  if(tot < 2000) return null;
+  let worst = null, worstScore = 0;
+  bd.forEach(b => {
+    const impr = num(b.impressions), clk = num(b.clicks);
+    if(impr < 1000) return;                              // too small to read anything into
+    const share = impr/tot;
+    if(share < 0.2) return;                              // a tiny line dragging isn't worth a flag
+    const sibImpr = tot - impr;
+    const sibClk  = bd.reduce((t,x)=>t+(x===b?0:num(x.clicks)), 0);
+    // The sibling-clicks floor doubles as "does this buy even report clicks", so CTV and other
+    // click-less campaigns never reach the comparison at all.
+    if(sibImpr < 1000 || sibClk < 25) return;
+    const ctr = clk/impr, sibCtr = sibClk/sibImpr;
+    if(sibCtr <= 0) return;
+    const ratio = ctr > 0 ? sibCtr/ctr : Infinity;
+    if(ratio < 5) return;
+    // How far off it is, weighted by how much of the delivery it is eating.
+    const score = share * Math.min(ratio, 100);
+    if(score > worstScore){ worstScore = score; worst = { name:b.name, ctr, sibCtr, share, impr, ratio }; }
+  });
+  return worst;
 }
 
 // The code to actually show for a partner, given the (possibly empty) custom map.
@@ -11150,6 +11205,10 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
       impressions: (disp && disp.impressions) || c.impressions };
     const g = gradeCampaignKpis(merged, kpiBenchmarks);   // g.ctr/g.vcr/g.cpm set only at sev≥2
     if(g.ctr) out.push("ctr");
+    // One ad set inside this campaign performing far worse than its siblings. The campaign-level
+    // CTR above can be perfectly healthy while this is true — that is the whole reason it is a
+    // separate signal and not a stricter version of the CTR check.
+    if(draggingLineOf(c)) out.push("dragline");
     if(g.cpm) out.push("cpm");
     if(g.vcr) out.push("vcr");
     // Pacing-based signals grade on the campaign's NATURAL basis: real FLIGHTS on whole-flight pace, monthly
