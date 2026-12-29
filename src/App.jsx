@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/29/2026c";
+const APP_VERSION = "12/29/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -12790,9 +12790,10 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
         {/* divider so Clear isn't adjacent to Edit */}
         <div style={{width:1,alignSelf:"stretch",background:lightMode?"#e2e8f0":"#1e3350",margin:"1px 0"}}/>
         {clearPendingId===c.id
-          ? <button onClick={()=>{ onClearMetrics(c.id); setClearPendingId(null); }} title="Confirm clear metrics"
+          ? <button onClick={()=>{ onClearMetrics(c.id); setClearPendingId(null); }}
+              title="Confirm — clears this campaign's metrics AND forgets which platform lines feed it, so the next check-in asks you where they belong"
               style={{background:lightMode?"#fee2e2":"#2a0e0e",border:`1px solid ${lightMode?"#fca5a5":"#ef444466"}`,borderRadius:5,color:"#ef4444",fontSize:12,padding:"4px 6px",cursor:"pointer",fontWeight:700,lineHeight:1}}>✕</button>
-          : <button onClick={()=>setClearPendingId(c.id)} title="Clear metrics"
+          : <button onClick={()=>setClearPendingId(c.id)} title="Clear metrics — also forgets which platform lines feed this campaign, so a wrong mapping can be re-pointed"
               style={{background:"none",border:lightMode?"1px solid #e2e8f0":"1px solid #1e3350",borderRadius:5,color:lightMode?"#94a3b8":"#3d5a72",fontSize:12,padding:"4px 6px",cursor:"pointer",lineHeight:1}}>✕</button>}
       </div>
     </div>
@@ -18500,6 +18501,85 @@ function CampaignPicker({ value, options, searchOptions, archivedIds, onPick, on
 // The stored key encodes the source and the line; the value carries the campaign. Keys come in a
 // few shapes (compound TradeDesk adv+camp, Meta account, plain per-name), so the line is parsed
 // out of the key rather than assumed to be a field.
+// Forget every remembered line that feeds one campaign. Clearing a campaign's metrics in Pacing
+// is what you do when the numbers landed there wrongly — and the mapping is WHY they landed there,
+// so leaving it behind means the very next check-in silently puts them back without asking.
+// Per-campaign clear only: the month-reset bulk clear must NOT call this, or a new month would
+// start with every mapping gone and the whole book needing to be re-mapped by hand.
+const CSV_REJECTED_KEY = "campaign-tracker-csv-rejected";
+
+// The file-row text a mapping key was built from, so a rejection can be matched against the rows of
+// a future check-in. Keys come in three shapes and only the line text is useful here.
+function lineOfMappingKey(key){
+  const k = String(key||"");
+  let m = /^([^|]+)\|\|acc:(.+?)\|\|camp:(.+)$/.exec(k);       // Meta: account + campaign
+  if(m) return { source:m[1], line:`${m[2]} \u00b7 ${m[3]}` };
+  m = /^([^|]+)\|\|adv:(.+?)\|\|camp:(.+)$/.exec(k);           // TradeDesk: advertiser + campaign
+  if(m) return { source:m[1], line:m[3] };
+  m = /^([^|]+)\|\|(.+)$/.exec(k);                              // plain per-name
+  if(m && !/^(acc|adv):/.test(m[2])) return { source:m[1], line:m[2] };
+  return null;
+}
+function rejectionKey(line){ return String(line||"").toLowerCase().trim(); }
+function readRejections(){ try{ return JSON.parse(localStorage.getItem(CSV_REJECTED_KEY)||"{}"); }catch(e){ return {}; } }
+function writeRejections(r){ try{ localStorage.setItem(CSV_REJECTED_KEY, JSON.stringify(r)); }catch(e){} }
+
+// Clearing a campaign's metrics says "these lines do not belong here". Deleting the remembered
+// mapping is not enough on its own: with no mapping, the next check-in falls back to fuzzy name
+// matching and simply re-derives the same answer — "Fidelity Bank Platteville Mortgage 2026 Social"
+// scores 0.500 against "Fidelity Bank Branding Social 2026" purely on the generic words they share
+// (fidelity, bank, social, 2026), beating the campaign that actually says Platteville. So record the
+// rejection and keep fuzzy from proposing that campaign for that line again. Confirming the pair
+// yourself clears the rejection — an explicit choice always outranks a remembered refusal.
+function rememberRejection(line, campId){
+  if(!line || campId==null) return;
+  const r = readRejections();
+  const rk = rejectionKey(line);
+  const list = Array.isArray(r[rk]) ? r[rk] : [];
+  if(!list.includes(String(campId))) list.push(String(campId));
+  r[rk] = list;
+  writeRejections(r);
+}
+function rememberRejections(keys, campId){
+  if(!keys || !keys.length || campId==null) return;
+  const r = readRejections();
+  keys.forEach(k=>{
+    const d = lineOfMappingKey(k);
+    if(!d) return;
+    const rk = rejectionKey(d.line);
+    const list = Array.isArray(r[rk]) ? r[rk] : [];
+    if(!list.includes(String(campId))) list.push(String(campId));
+    r[rk] = list;
+  });
+  writeRejections(r);
+}
+function isRejected(line, campId){
+  const list = readRejections()[rejectionKey(line)];
+  return Array.isArray(list) && list.includes(String(campId));
+}
+function unrejectPair(line, campId){
+  const r = readRejections();
+  const rk = rejectionKey(line);
+  if(!Array.isArray(r[rk])) return;
+  const next = r[rk].filter(x=>x!==String(campId));
+  if(next.length) r[rk]=next; else delete r[rk];
+  writeRejections(r);
+}
+
+function forgetMappingsForCampaign(campId){
+  if(campId == null) return 0;
+  try{
+    const maps = JSON.parse(localStorage.getItem(CSV_MAPPINGS_KEY) || "{}");
+    const want = String(campId);
+    const doomed = Object.keys(maps).filter(k => maps[k] && String(maps[k].campId) === want);
+    if(!doomed.length) return 0;
+    doomed.forEach(k => { delete maps[k]; });
+    localStorage.setItem(CSV_MAPPINGS_KEY, JSON.stringify(maps));
+    rememberRejections(doomed, campId);
+    return doomed.length;
+  }catch(e){ return 0; }
+}
+
 function describeMappingKey(key){
   const parts = String(key||"").split("||");
   const source = parts[0] || "";
@@ -19692,6 +19772,29 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // lookupMemory: for TradeDesk, the csvName passed here is the TTD campaign name,
   // but the stable key we save is the advertiser name. So we try both.
   // For Google: primary key is Account Name (stable across exports; campaign names change per ad set).
+  // Which Meta ad accounts fan out across SEVERAL tracker campaigns. The account-only key below is
+  // a catch-all: it is rewritten to whatever campaign you last confirmed in that account, so in an
+  // account holding many campaigns it quietly adopts every OTHER campaign in the account too.
+  // That is how two small mortgage campaigns kept landing inside Fidelity Bank Branding: confirming
+  // the Branding line re-pointed the catch-all at Branding, and the mortgage rows — having no key
+  // of their own — fell through to it. Forgetting the bad mapping could never win, because the
+  // next confirmation recreated it. Where an account demonstrably serves more than one campaign
+  // there IS no sensible default, so an unrecognised row must go to review instead.
+  const fannedOutAccounts = React.useMemo(()=>{
+    const perAcc = new Map();
+    Object.keys(savedMappings||{}).forEach(k=>{
+      const m = /^Facebook\/Meta\|\|acc:(.+?)\|\|camp:/.exec(k);
+      if(!m) return;
+      const v = savedMappings[k];
+      if(!v || v.campId==null) return;
+      if(!perAcc.has(m[1])) perAcc.set(m[1], new Set());
+      perAcc.get(m[1]).add(String(v.campId));
+    });
+    const out = new Set();
+    perAcc.forEach((ids, acc)=>{ if(ids.size > 1) out.add(acc); });
+    return out;
+  }, [savedMappings]);
+
   function lookupMemory(source, csvName, row){
     if(source==="TradeDesk" && row){
       const advName    = getTTDAdvertiserName(row);
@@ -19766,10 +19869,13 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         const compoundKey = `Facebook/Meta||acc:${accName.toLowerCase()}||camp:${fbCampSub.toLowerCase()}`;
         const compoundEntry = savedMappings[compoundKey];
         if(compoundEntry && fullPool.find(c=>String(c.id)===String(compoundEntry.campId))) return compoundEntry.campId;
-        // 2. Acc-only fallback — older saves used this format
-        const accKey = `Facebook/Meta||acc:${accName.toLowerCase()}`;
-        const accEntry = savedMappings[accKey];
-        if(accEntry && fullPool.find(c=>String(c.id)===String(accEntry.campId))) return accEntry.campId;
+        // 2. Acc-only fallback — older saves used this format. Only safe where the account maps to
+        //    ONE campaign; see fannedOutAccounts above for why it is poison in a multi-campaign one.
+        if(!fannedOutAccounts.has(accName.toLowerCase())){
+          const accKey = `Facebook/Meta||acc:${accName.toLowerCase()}`;
+          const accEntry = savedMappings[accKey];
+          if(accEntry && fullPool.find(c=>String(c.id)===String(accEntry.campId))) return accEntry.campId;
+        }
       }
     }
     // Fallback: key by campaign name (non-TTD/Google sources + TTD legacy)
@@ -19802,6 +19908,8 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     mappingEntries.forEach(({csvName,campId,campName,advertiserName,accountName})=>{
       if(!campId) return;
       const payload={campId,campName,source,learnedAt:getToday()};
+      // You just said this line belongs here, so drop any rejection recorded for the pair.
+      unrejectPair(csvName, campId);
       if(source==="TradeDesk" && advertiserName){
         // Compound key: adv + TTD campaign name — one slot per row, never collides across
         // multiple tracker campaigns that share the same TTD advertiser.
@@ -19827,7 +19935,16 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
         if (fbCampSub) {
           next[`Facebook/Meta||acc:${accountName.toLowerCase()}||camp:${fbCampSub.toLowerCase()}`] = {...payload, accountName, fbCampSub};
         }
-        next[`Facebook/Meta||acc:${accountName.toLowerCase()}`] = {...payload, accountName};
+        // The account-only catch-all is only meaningful while the account holds ONE campaign. Once a
+        // second campaign in the same account is mapped somewhere else there is no default any more,
+        // so drop it rather than leave it pointing at whichever line was confirmed most recently —
+        // left behind, it silently adopts every unrecognised campaign in that account.
+        const accPrefix = `Facebook/Meta||acc:${accountName.toLowerCase()}||camp:`;
+        const accIds = new Set();
+        Object.keys(next).forEach(k=>{ if(k.startsWith(accPrefix) && next[k] && next[k].campId!=null) accIds.add(String(next[k].campId)); });
+        const accOnlyKey = `Facebook/Meta||acc:${accountName.toLowerCase()}`;
+        if(accIds.size > 1) delete next[accOnlyKey];
+        else next[accOnlyKey] = {...payload, accountName};
       }
       // Always also save by campaign name as a fallback key (used by non-TTD/Google sources
       // and as legacy fallback for older TTD saves that lacked the compound key).
@@ -19859,6 +19976,8 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
       const csvName=getCampName(row,source);
       let bestId="",bestScore=0;
       camps.forEach(c=>{
+        // Cleared once means cleared: never re-propose a pairing you explicitly undid.
+        if(isRejected(csvName, c.id)) return;
         const score=fuzzyScore(csvName,c.campaignName);
         if(score>bestScore&&score>=0.45){ bestScore=score; bestId=c.id; }
       });
@@ -28156,20 +28275,30 @@ function AppInner() {
     // shows it as unmatched (rather than auto-routing it to the campaign you
     // just removed it from).
     try {
-      const stored = JSON.parse(localStorage.getItem("campaign-tracker-csv-mappings") || "{}");
-      const lineNameLower = line.name.toLowerCase();
-      let changed = false;
+      const stored = JSON.parse(localStorage.getItem(CSV_MAPPINGS_KEY) || "{}");
+      const lineNameLower = line.name.toLowerCase().trim();
+      const doomed = [];
       Object.keys(stored).forEach(key => {
         const entry = stored[key];
         if (!entry || String(entry.campId) !== String(fromCampaignId)) return;
-        if (key.toLowerCase().includes(lineNameLower) ||
+        // Rebuild the line text the key was BUILT from instead of hoping the key contains it.
+        // A Meta key is "…||acc:<account>||camp:<campaign>" while the line reads
+        // "<Account> · <Campaign>", so the old substring test never matched one — which is why
+        // clearing a Meta line left its mapping in place and the next check-in put it straight back.
+        const d = lineOfMappingKey(key);
+        if ((d && d.line.toLowerCase().trim() === lineNameLower) ||
+            key.toLowerCase().includes(lineNameLower) ||
             (entry.campName && entry.campName.toLowerCase().includes(lineNameLower)) ||
             (entry.ttdCampName && entry.ttdCampName.toLowerCase() === lineNameLower)) {
-          delete stored[key];
-          changed = true;
+          doomed.push(key);
         }
       });
-      if (changed) localStorage.setItem("campaign-tracker-csv-mappings", JSON.stringify(stored));
+      doomed.forEach(k => { delete stored[k]; });
+      if (doomed.length) localStorage.setItem(CSV_MAPPINGS_KEY, JSON.stringify(stored));
+      // Record the refusal whether or not a stored key matched: with no mapping at all the check-in
+      // falls back to fuzzy name matching, which re-derives the same pairing from the words the two
+      // names happen to share. Confirming the pair yourself clears this again.
+      rememberRejection(line.name, fromCampaignId);
     } catch (e) { console.warn("Failed to clean mapping memory after clear:", e); }
     const fromCamp = campaigns.find(c => c.id === fromCampaignId);
     if (fromCamp) {
@@ -28344,6 +28473,11 @@ function AppInner() {
         stored[`${src}||${lineNameLower}`] = { campId:String(toCampaignId), campName: toCamp ? toCamp.campaignName.trim() : "", source:src, learnedAt:today, viaMove:true };
       });
       localStorage.setItem(CSV_MAPPINGS_KEY, JSON.stringify(stored));
+      // Moving a line is the same judgement as clearing it, plus a destination: it does not belong
+      // on the campaign it came from, and it does belong on the one you picked. Record both, so
+      // fuzzy can't walk it back to the old campaign and an earlier refusal can't block the new one.
+      rememberRejection(line.name, fromCampaignId);
+      unrejectPair(line.name, toCampaignId);
     } catch (e) {
       console.warn("Failed to update mapping memory after line reassign:", e);
     }
@@ -29420,6 +29554,8 @@ function AppInner() {
     "campaign-tracker-partner-prefixes",   // IO prefix aliases
     CUSTOM_PLATFORMS_KEY,                  // custom platforms + colors
     CSV_MAPPINGS_KEY,                      // Quick Check-in name memory (auto-map)
+    CSV_REJECTED_KEY,                      // ...and the pairings you explicitly undid, so a
+                                           //    restored backup doesn't re-propose them
     "zeus-benchmarks",                     // per-platform KPI benchmarks
     TIMEZONE_KEY,                          // tracker time zone
     "qci-ignored-names",                   // QCI ignore list
@@ -30805,7 +30941,8 @@ function AppInner() {
               }));
               if(typeof window!=="undefined" && typeof requestAnimationFrame==="function")
                 requestAnimationFrame(()=>requestAnimationFrame(()=>window.scrollTo(0, sy)));
-              addLog({type:"checked", campaignName: campaigns.find(c=>c.id===id)?.campaignName||"", partner:"", platform:"", detail:"Metrics cleared from pacing tab"});
+              const forgot = forgetMappingsForCampaign(id);
+              addLog({type:"checked", campaignName: campaigns.find(c=>c.id===id)?.campaignName||"", partner:"", platform:"", detail:`Metrics cleared from pacing tab${forgot?` · forgot ${forgot} check-in mapping${forgot===1?"":"s"}`:""}`});
             }}/>
         ) : activeTab==="reports" ? (
           <ReportsTabWrapper campaigns={campaigns} archive={archive} reminders={reminders}/>
