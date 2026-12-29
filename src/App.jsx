@@ -341,7 +341,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/28/2026n";
+const APP_VERSION = "12/29/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -29247,19 +29247,46 @@ function AppInner() {
       return method;
     } catch(e){ console.error("Auto-backup failed:", e); return null; }
   };
-  // Daily trigger: once per calendar day when the app opens (after load/repair settles).
+  // Daily trigger. This used to run ONLY on mount, which quietly meant "once per app OPEN", not
+  // once per day — and an installed app left open for days never mounts again. Austin's folder went
+  // 12/22 -> 12/28 -> nothing on 12/29 for exactly that reason: the window simply stayed open.
+  //
+  // So the due-check now also runs on a timer and whenever the window is focused or made visible
+  // again, which is what "I came back to it this morning" actually looks like. The
+  // lastBackupDate === today guard still makes it at most one write a day, however often we look.
+  const lastBackupTryRef = React.useRef(0);
+  // runBackup closes over campaigns/reminders/archive/activityLog (buildBackupPayload reads them as
+  // React state), and the effect below has [] deps, so it would capture the version from mount. The
+  // old code got away with that because it fired 1.8s after load, when that state WAS current. A
+  // timer firing hours later through the same stale closure would write the data as of app open and
+  // call it today's backup — a silent, believable, wrong file. Always call through the live one.
+  const runBackupRef = React.useRef(runBackup);
+  runBackupRef.current = runBackup;
   useEffect(() => {
-    const cfg = readBackupCfg();
-    if (!cfg.enabled) return;
-    if (cfg.lastBackupDate === getToday()) return;
-    // Same trap one level down: EXPORT_KEY is set by a manual download AND by "Remind me later"
-    // on the export banner. Honouring it when a real backup FOLDER is configured meant snoozing a
-    // reminder, or downloading a copy, skipped that day's folder write. Only Downloads-as-backup
-    // can be satisfied by a download.
-    const lastExp = parseInt(localStorage.getItem(EXPORT_KEY) || "0");
-    if (cfg.method !== "folder" && lastExp && new Date(lastExp).toDateString() === new Date().toDateString()) return;
-    const t = setTimeout(() => { runBackup("load"); }, 1800);
-    return () => clearTimeout(t);
+    const dueCheck = () => {
+      const cfg = readBackupCfg();
+      if (!cfg.enabled) return;
+      if (cfg.lastBackupDate === getToday()) return;
+      // Same trap one level down: EXPORT_KEY is set by a manual download AND by "Remind me later"
+      // on the export banner. Honouring it when a real backup FOLDER is configured meant snoozing a
+      // reminder, or downloading a copy, skipped that day's folder write. Only Downloads-as-backup
+      // can be satisfied by a download.
+      const lastExp = parseInt(localStorage.getItem(EXPORT_KEY) || "0");
+      if (cfg.method !== "folder" && lastExp && new Date(lastExp).toDateString() === new Date().toDateString()) return;
+      // A backup that is due but failing (no folder permission) must not be retried every tick —
+      // each attempt rewrites the multi-MB IndexedDB safety copy. Once every 30 min is plenty.
+      if (Date.now() - lastBackupTryRef.current < 30*60*1000) return;
+      lastBackupTryRef.current = Date.now();
+      runBackupRef.current("load");
+    };
+    const t = setTimeout(dueCheck, 1800);
+    const iv = setInterval(dueCheck, 15*60*1000);
+    const onVis = () => { if(!document.hidden) dueCheck(); };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", dueCheck);
+    return () => { clearTimeout(t); clearInterval(iv);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", dueCheck); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Keep the durable IndexedDB safety copy NEAR-CURRENT (not just once a day) — a wipe then costs at most
