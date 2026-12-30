@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/29/2026d";
+const APP_VERSION = "12/30/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -11637,6 +11637,12 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     return currentImpr > 0 && currentImpr <= priorDay.impr;
   });
 
+  // Stalled campaigns stay in their own pacing bucket and carry a flag there, rather than being
+  // lifted into a list of their own at the top: the user scans this tab by pacing, so a row pulled
+  // out of Behind is a row he no longer sees where he looks for it. The panel above is a count and
+  // a Dismiss All, not a second copy of the rows — that copy is what made every stall appear twice.
+
+
   // ── Line-level "gone quiet" detection ────────────────────────────────────────
   // Catches a single ad line (e.g. a retargeting set) that stopped delivering even when the
   // PARENT campaign is still growing — something the campaign-level stall check above can't
@@ -11691,14 +11697,13 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   // signal the Trouble flag uses (served 0 yesterday, active + in-flight + has delivered), and shows how
   // long it's been dark. Campaigns already flagged as stalled, or shown as a line above, are skipped.
   const quietCampaigns = (() => {
-    const stallIds = new Set(noActivityRows.map(r => r.c.id));
     const lineIds  = new Set(quietLines.map(q => q.c.id));
     const out = [];
     filtered.forEach(row => {
       const c = row.c;
       if (!inView(c)) return;
       if (isFlightRow(row)) return;            // flights live on the ✈ Flights tab
-      if (stallIds.has(c.id) || lineIds.has(c.id)) return;
+      if (lineIds.has(c.id)) return;   // a campaign whose individual lines are already flagged
       if (!reasonsOf(row).includes("dark")) return;   // same "served 0 yesterday" signal as the Trouble chip
       const info = lastDeliveredFromSeries(c, pacingNow());
       if (!info) return;
@@ -11715,6 +11720,32 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     out.sort((a, b) => (b.darkDays || 0) - (a.darkDays || 0));
     return out;
   })();
+
+  // ── One campaign-level "went dark" lookup ───────────────────────────────────────
+  // Two detectors used to cover this and a campaign could only ever be in one, so the day count
+  // went missing exactly when it mattered. They are now one flag, rendered on the campaign's own
+  // row in whichever pacing bucket it sits in. The series evidence wins where both apply: it is
+  // the one that knows how long the campaign has actually been dark.
+  const darkInfoById = React.useMemo(() => {
+    const m = new Map();
+    const fmtU = (n) => n >= 1000000 ? (n/1000000).toFixed(1)+"M" : n >= 1000 ? (n/1000).toFixed(0)+"K" : String(n);
+    // Flat since the last check-in — a floor of one day, with no series date to quote.
+    noActivityRows.forEach(r => {
+      const c = r.c;
+      const prior = (c.checkInLog || "").split("\n").filter(Boolean)
+        .map(parseLogLine).filter(Boolean).find(e => e.dateStr !== today);
+      const base = prior?.impr || parseInt(c.lastCheckInImpr) || 0;
+      m.set(c.id, { days: 1, lastDisp: null, stuckAt: base > 0 ? fmtU(base) : null, keys: [stallKey(c)] });
+    });
+    // Dark for 2+ completed days — wins on wording, because it carries the real count, and adds
+    // its key to any the stall pass already recorded for the same campaign.
+    quietCampaigns.forEach(q => {
+      const prev = m.get(q.c.id);
+      m.set(q.c.id, { days: q.darkDays, lastDisp: q.lastDisp, stuckAt: null,
+                      keys: [...(prev ? prev.keys : []), q.key] });
+    });
+    return m;
+  }, [noActivityRows, quietCampaigns, today]);
 
   // ── Ad-level "gone quiet" detection ──────────────────────────────────────────
   // Same idea as quietLines but for individual CREATIVES (from the Quick Check-in creative report):
@@ -11979,6 +12010,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   }
 
   function PacingCard({c,disp,pacing,monthlyGoal}){
+    const _cardDark = darkInfoById.get(c.id);
     const [breakdownOpen, setBreakdownOpen] = useState(false);
     const now=new Date(),dim=new Date(now.getFullYear(),now.getMonth()+1,0).getDate(),dom=now.getDate();
     const cardMetricKind = pacingMetricFor(c.platform, c.dealType);
@@ -12042,21 +12074,27 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
         {dr!==null&&<span style={{fontSize:10,fontWeight:700,...vBadge(drc),borderRadius:4,padding:"1px 6px",marginLeft:2}}>
           {dr<=0?"Ended":dr===1?"Last day":dr+"d left"}
         </span>}
-        {/* Quick status toggle — flip active↔off without opening the Edit modal.
-            Useful after seeing a ✓ Goal Hit badge: one click to pause the campaign. */}
+        {_cardDark && (
+        <span title={_cardDark.days >= 2
+            ? `Went dark \u2014 no delivery for ${_cardDark.days} days${_cardDark.lastDisp ? ` \u00b7 last delivered ${_cardDark.lastDisp}` : ""}.`
+            : "Went dark \u2014 delivery hasn't grown since your last check-in."}
+          style={{marginLeft:"auto",fontSize:12,lineHeight:1,cursor:"default"}}>🚩</span>
+      )}
+      <button onClick={()=>onEdit(c)} style={{marginLeft:_cardDark?0:"auto",background:lightMode?"#e2e8f0":"#162236",border:"1px solid "+(lightMode?"#94a3b8":"#334155"),borderRadius:5,color:lightMode?"#334155":lmTxtM,fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:600,flexShrink:0}}>Edit</button>
+      {/* Quick status toggle — flip active/off without opening the Edit modal. Sits after
+          Edit, which is the action used many times a day; pausing is occasional. */}
         {c.status === "active" && (
           <button onClick={()=>onSetStatus(c.id, "off")} title="Pause campaign (set status to off)"
-            style={{marginLeft:"auto",background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:5,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:700,flexShrink:0}}>
+            style={{background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:5,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:700,flexShrink:0}}>
             ⏸ Pause
           </button>
         )}
         {c.status === "off" && (
           <button onClick={()=>onSetStatus(c.id, "active")} title="Activate campaign"
-            style={{marginLeft:"auto",background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:5,color:lightMode?"#059669":"#00d48a",fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:700,flexShrink:0}}>
+            style={{background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:5,color:lightMode?"#059669":"#00d48a",fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:700,flexShrink:0}}>
             ▶ Activate
           </button>
         )}
-        <button onClick={()=>onEdit(c)} style={{marginLeft:c.status==="active"||c.status==="off"?0:"auto",background:lightMode?"#e2e8f0":"#162236",border:"1px solid "+(lightMode?"#94a3b8":"#334155"),borderRadius:5,color:lightMode?"#334155":lmTxtM,fontSize:11,padding:"3px 8px",cursor:"pointer",fontWeight:600,flexShrink:0}}>Edit</button>
       </div>
       <div style={{fontSize:11,color:lmTxtS,marginBottom:6}}>{c.mediaPartner}</div>
 
@@ -12266,6 +12304,31 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
   const GRID = "minmax(280px,1.4fr) 72px 240px 80px 124px 84px 84px 104px 90px 68px 76px 76px 76px 62px 118px";
 
   function TableRow({c,disp,pacing,monthlyGoal,flightChart}){
+    // The stall flag is looked up here rather than passed in, so a row carries it in whichever
+    // pacing bucket it lands in. darkInfoById is a const declared above this function; it is read
+    // at render time, so the hoisted declaration is safe.
+    const _dark = darkInfoById.get(c.id);
+    const stallNote = !_dark ? null : (()=>{
+      // Day one reads as a soft "nothing yesterday"; after that it states how long and since when,
+      // which is the thing worth acting on.
+      const label = _dark.days >= 2
+        ? `no delivery ${_dark.days}d`
+        : "nothing yesterday";
+      const tip = (_dark.days >= 2
+        ? `No delivery for ${_dark.days} days${_dark.lastDisp ? ` \u00b7 last delivered ${_dark.lastDisp}` : ""}.`
+        : `Delivery hasn't grown since your last check-in${_dark.stuckAt ? ` \u2014 stuck at ${_dark.stuckAt} impressions` : ""}.`)
+        + " Could be paused, finished, or a slow day \u2014 verify, then dismiss.";
+      return (<>
+        <span title={tip} style={{fontSize:9,fontWeight:700,whiteSpace:"nowrap",flexShrink:0,cursor:"default",
+          color:_dark.days>=2?(lightMode?"#dc2626":"#f87171"):(lightMode?"#c2410c":"#fbbf24"),
+          background:_dark.days>=2?(lightMode?"#fee2e2":"#3a0010"):(lightMode?"#fef3c7":"#1a1208"),
+          border:`1px solid ${_dark.days>=2?"#ef444455":"#f59e0b55"}`,borderRadius:3,padding:"0 4px"}}>🚩 {label}</span>
+        <button onClick={(e)=>{e.stopPropagation(); dismissAll(_dark.keys);}} title="Dismiss \u2014 stays hidden until it delivers again"
+          style={{background:lightMode?"#f8fafc":"#162236",border:"1px solid "+(lightMode?"#cbd5e1":"#334155"),borderRadius:3,color:lmTxtM,fontSize:9,padding:"1px 6px",cursor:"pointer",fontWeight:600,flexShrink:0}}>
+          Dismiss
+        </button>
+      </>);
+    })();
     // Breakdown-expanded state is lifted to the parent (expandedRows Set, keyed by campaign id) so it
     // survives the row remounts that happen whenever any campaign changes — see expandedRows comment.
     // The shim preserves the existing setRowBreakdownOpen(bool) and setRowBreakdownOpen(v=>!v) calls.
@@ -12529,6 +12592,10 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           {rowBreakdown&&<span style={{fontSize:9,color:lightMode?"#3b82f6":"#7ec8ff",background:lightMode?"#dbeafe":"#0a2540",borderRadius:3,padding:"0 4px",fontWeight:700,flexShrink:0}}>{rowBreakdown.length}</span>}
         </div>
         <div style={{display:"flex",alignItems:"center",gap:6,overflow:"hidden"}}>
+          {/* Stall flag + Dismiss sit with the row's other badges. They used to be absolutely
+              positioned over the row at a fixed right offset, so they sat on top of whatever buttons
+              happened to be there; the controls column has no room for them either. */}
+          {stallNote}
           {/* Full flight dates "M/D/YY - M/D/YY" (the user) — start neutral, END colour-coded by
               days-left urgency (drc) so an imminent end still reads yellow/red. The old "· ends"
               and mid-month "↪ started" badges are gone: the range now shows both dates outright. */}
@@ -12772,11 +12839,13 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           : <span style={{fontSize:11,color:lmTxtD}}>—</span>}
       </div>
 
-      {/* Edit + Clear + status toggle. Edit is a clearly-labeled button (not a bare pencil) and the
-          destructive ✕ (clear metrics) is pushed to the far right with a divider, so Edit is easy to hit
-          and hard to confuse with Clear. */}
+      {/* Edit + status toggle + Clear. Edit comes first and is a clearly-labeled button (not a bare
+          pencil) because it is the action used many times a day; pause is occasional. The destructive
+          ✕ (clear metrics) stays at the far right behind a divider. */}
       <div style={{display:"flex",flexDirection:"row",gap:5,alignItems:"center"}}>
-        {/* Quick pause/activate without opening the modal */}
+        <button onClick={()=>onEdit(c)} title="Edit campaign — open the full editor"
+          style={{display:"inline-flex",alignItems:"center",gap:4,background:lightMode?"#e0f2fe":"#0a2030",border:`1px solid ${lightMode?"#7dd3fc":"#00d9ff55"}`,borderRadius:5,color:lightMode?"#0369a1":"#7fe3f5",fontSize:11,fontWeight:700,padding:"4px 9px",cursor:"pointer",lineHeight:1,whiteSpace:"nowrap"}}>✎ Edit</button>
+        {/* Quick pause/activate without opening the modal — second, because editing is the far more common action */}
         {c.status === "active" && (
           <button onClick={()=>onSetStatus(c.id, "off")} title="Pause campaign (set to off)"
             style={{background:lightMode?"#fef3c7":"#1a1208",border:`1px solid ${lightMode?"#f59e0b":"#f59e0b60"}`,borderRadius:5,color:lightMode?"#d97706":"#fbbf24",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>⏸</button>
@@ -12785,16 +12854,10 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
           <button onClick={()=>onSetStatus(c.id, "active")} title="Activate campaign"
             style={{background:lightMode?"#d1fae5":"#002e24",border:`1px solid ${lightMode?"#10b981":"#00c89660"}`,borderRadius:5,color:lightMode?"#059669":"#00d48a",fontSize:11,padding:"4px 6px",cursor:"pointer",lineHeight:1,fontWeight:700}}>▶</button>
         )}
-        <button onClick={()=>onEdit(c)} title="Edit campaign — open the full editor"
-          style={{display:"inline-flex",alignItems:"center",gap:4,background:lightMode?"#e0f2fe":"#0a2030",border:`1px solid ${lightMode?"#7dd3fc":"#00d9ff55"}`,borderRadius:5,color:lightMode?"#0369a1":"#7fe3f5",fontSize:11,fontWeight:700,padding:"4px 9px",cursor:"pointer",lineHeight:1,whiteSpace:"nowrap"}}>✎ Edit</button>
-        {/* divider so Clear isn't adjacent to Edit */}
+        {/* divider so Clear isn't adjacent to the buttons you actually use */}
         <div style={{width:1,alignSelf:"stretch",background:lightMode?"#e2e8f0":"#1e3350",margin:"1px 0"}}/>
-        {clearPendingId===c.id
-          ? <button onClick={()=>{ onClearMetrics(c.id); setClearPendingId(null); }}
-              title="Confirm — clears this campaign's metrics AND forgets which platform lines feed it, so the next check-in asks you where they belong"
-              style={{background:lightMode?"#fee2e2":"#2a0e0e",border:`1px solid ${lightMode?"#fca5a5":"#ef444466"}`,borderRadius:5,color:"#ef4444",fontSize:12,padding:"4px 6px",cursor:"pointer",fontWeight:700,lineHeight:1}}>✕</button>
-          : <button onClick={()=>setClearPendingId(c.id)} title="Clear metrics — also forgets which platform lines feed this campaign, so a wrong mapping can be re-pointed"
-              style={{background:"none",border:lightMode?"1px solid #e2e8f0":"1px solid #1e3350",borderRadius:5,color:lightMode?"#94a3b8":"#3d5a72",fontSize:12,padding:"4px 6px",cursor:"pointer",lineHeight:1}}>✕</button>}
+        <button onClick={()=>setClearPendingId(c.id)} title="Clear metrics — also forgets which platform lines feed this campaign, so a wrong mapping can be re-pointed"
+          style={{background:"none",border:lightMode?"1px solid #e2e8f0":"1px solid #1e3350",borderRadius:5,color:lightMode?"#94a3b8":"#3d5a72",fontSize:12,padding:"4px 6px",cursor:"pointer",lineHeight:1}}>✕</button>
       </div>
     </div>
     {/* Performance brief — plain-language 1–2 sentence summary (deterministic, no AI), first thing in the
@@ -13906,7 +13969,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
             {[
               {on:showMoM,        set:setShowMoM,        label:"📅 vs Last Month",     desc:"Delivery vs the same point last month"},
               ...(lastBackup?[{on:showLastMonth, set:setShowLastMonth, label:"🗓️ Last Month recap", desc:`${lastBackup.label}'s final results`}]:[]),
-              {on:showQuietLines, set:setShowQuietLines, label:"🚩 Stopped Delivering", desc:"Campaigns/lines/ads that stopped delivering (auto-flags when found)", badge:quietLines.length+quietAds.length+quietCampaigns.length},
+              {on:showQuietLines, set:setShowQuietLines, label:"🚩 Stopped Delivering", desc:"Lines and ads that stopped delivering (auto-flags when found)", badge:quietLines.length+quietAds.length},
               {on:showForecast,   set:setShowForecast,   label:"📈 Forecast",          desc:"Projected end-of-month finish"},
               {on:showAnomalies,  set:setShowAnomalies,  label:"🔍 Anomalies",         desc:"Abnormal daily delivery", badge:anomalyCount},
             ].map((it,ix)=>(
@@ -13978,7 +14041,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
     {pacingView !== "lifetime" && (
     <div style={{display:"flex",gap:10,marginBottom:10,alignItems:"center",fontSize:10,color:lmTxtD,flexWrap:"wrap"}}>
       <span style={{fontWeight:700,color:lmTxtS}}>{filtered.length - (showFlightsHere ? 0 : flightRowCount)} campaigns</span>
-      {noActivityRows.length>0&&<span title="Campaigns whose delivery hasn't grown since a prior check-in — see the Possibly Stalled panel below" style={{color:lmC("#fde047"),fontWeight:700}}>🚩 {noActivityRows.length} stalled</span>}
+      {darkInfoById.size>0&&<span title="Campaigns that stopped delivering — each is flagged 🚩 on its own row, with how long it has been dark" style={{color:lmC("#fde047"),fontWeight:700}}>🚩 {noActivityRows.length} stalled</span>}
       {notStartedRunning.length>0&&(
         <span
           title={"Held out of pacing until they start (no delivery to pace against):\n"+notStartedRunning.slice(0,12).map(c=>{const[y,m,d]=c.startDate.slice(0,10).split("-");return `• ${(c.campaignName||"").trim()} — starts ${parseInt(m)}/${parseInt(d)}/${y.slice(2)}`;}).join("\n")+(notStartedRunning.length>12?`\n…and ${notStartedRunning.length-12} more`:"")}
@@ -14044,29 +14107,19 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
         Catches a single ad line that stopped even while its parent campaign keeps running (e.g. a
         retargeting set that shut off). Dismissible per line. The toolbar toggle still opens it manually
         (to show the "nothing quiet" all-clear) but is no longer required for a real alert to appear. */}
-    {(showQuietLines || quietLines.length>0 || quietAds.length>0 || quietCampaigns.length>0) && (
+    {(showQuietLines || quietLines.length>0 || quietAds.length>0) && (
       <div style={{background:lightMode?"#fff7ed":"#1a0f00",border:`1px solid ${lightMode?"#fdba74":"#f9731640"}`,borderRadius:9,padding:"10px 14px",marginBottom:12}}>
-        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:(quietLines.length||quietAds.length||quietCampaigns.length)?8:0,flexWrap:"wrap"}}>
-          <span style={{fontSize:12,fontWeight:800,color:lightMode?"#c2410c":"#fb923c"}}>🚩 Stopped Delivering ({quietLines.length+quietAds.length+quietCampaigns.length})</span>
+        <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:(quietLines.length||quietAds.length)?8:0,flexWrap:"wrap"}}>
+          <span style={{fontSize:12,fontWeight:800,color:lightMode?"#c2410c":"#fb923c"}}>🚩 Stopped Delivering ({quietLines.length+quietAds.length})</span>
           <span style={{fontSize:10,color:lmTxtS}}>A campaign, line, or ad that stopped delivering while still in flight — easy to miss. Campaigns = no delivery for 2+ days; lines = no new impressions since your last check-in; ads = since your last creative import.</span>
         </div>
-        {(quietLines.length+quietAds.length+quietCampaigns.length)===0 && <div style={{fontSize:11,color:lmTxtS}}>Nothing has gone quiet — every campaign, line, and ad is still delivering. (Dismissed alerts stay hidden until it delivers again or a new creative report is dropped.)</div>}
+        {(quietLines.length+quietAds.length)===0 && <div style={{fontSize:11,color:lmTxtS}}>Nothing has gone quiet — every campaign, line, and ad is still delivering. (Dismissed alerts stay hidden until it delivers again or a new creative report is dropped.)</div>}
         {/* Whole campaigns that went dark (served 0 yesterday). Catches single-line campaigns with no
             per-line breakdown — the common case the line check below can't see. */}
-        {quietCampaigns.length>0 && <div style={{fontSize:10,fontWeight:700,color:lightMode?"#9a3412":"#fdba74",textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:4,display:"flex",alignItems:"center",gap:8}}>Campaigns ({quietCampaigns.length}){quietCampaigns.length>1 && <button onClick={()=>dismissAll(quietCampaigns.map(q=>q.key))} title="Dismiss all these campaigns until they deliver again" style={{background:"none",border:`1px solid ${lightMode?"#fdba74":"#f9731660"}`,borderRadius:5,color:lightMode?"#c2410c":"#fb923c",fontSize:9,fontWeight:700,padding:"1px 8px",cursor:"pointer",textTransform:"none",letterSpacing:0}}>Dismiss all</button>}</div>}
-        {quietCampaigns.length>0 && <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:(quietLines.length||quietAds.length)?10:0}}>
-          {quietCampaigns.map((q)=>(
-            <div key={q.c.id+"::dark"} style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",padding:"7px 10px",background:lmBg,border:`1px solid ${lmBrdR}`,borderRadius:7}}>
-              <span style={{...vBadge(PLT_COLORS[q.c.platform]||PLT_COLORS.default),borderRadius:3,padding:"1px 5px",fontSize:9,fontWeight:700,flexShrink:0}}>{q.c.platform}</span>
-              <span style={{fontSize:12,fontWeight:700,color:lmTxt,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:280}} title={q.c.campaignName.trim()}>{q.c.campaignName.trim()}</span>
-              <span style={{fontSize:10,fontWeight:700,color:lightMode?"#dc2626":"#f87171",background:lightMode?"#fee2e2":"#3a0010",border:`1px solid ${lightMode?"#fca5a5":"#7f1d1d"}`,borderRadius:5,padding:"2px 7px",whiteSpace:"nowrap"}}>
-no delivery for {q.darkDays} days{q.lastDisp?` · last delivered ${q.lastDisp}`:""}
-              </span>
-              <button onClick={()=>dismissQuietItem(q.key)} title="Dismiss — stays hidden until this campaign delivers again"
-                style={{marginLeft:"auto",background:"none",border:`1px solid ${lmBrd}`,borderRadius:5,color:lmTxtM,fontSize:10,padding:"2px 8px",cursor:"pointer",flexShrink:0}}>Dismiss</button>
-            </div>
-          ))}
-        </div>}
+        {/* No campaigns section: a campaign that went dark is flagged on its own pacing row, by
+            the Went Dark strip above. This used to be a second, separate detector that could never
+            fire at the same time as that one. Lines and ads have no equivalent elsewhere, so they
+            stay here. */}
         {quietLines.length>0 && <div style={{fontSize:10,fontWeight:700,color:lightMode?"#9a3412":"#fdba74",textTransform:"uppercase",letterSpacing:"0.06em",marginBottom:4,display:"flex",alignItems:"center",gap:8}}>Lines ({quietLines.length}){quietLines.length>1 && <button onClick={()=>dismissAll(quietLines.map(q=>q.key))} title="Dismiss all these lines until they deliver again" style={{background:"none",border:`1px solid ${lightMode?"#fdba74":"#f9731660"}`,borderRadius:5,color:lightMode?"#c2410c":"#fb923c",fontSize:9,fontWeight:700,padding:"1px 8px",cursor:"pointer",textTransform:"none",letterSpacing:0}}>Dismiss all</button>}</div>}
         <div style={{display:"flex",flexDirection:"column",gap:6}}>
           {quietLines.map((q)=>(
@@ -14285,50 +14338,24 @@ no delivery for {q.darkDays} days{q.lastDisp?` · last delivered ${q.lastDisp}`:
          containing block and would break the sticky first column (it would scroll away, not pin). */
       <div style={{border:"1px solid "+lmBrd,borderRadius:9,overflow:"visible",background:lmBg,marginBottom:8}}>
         <TableHeader/>
-        <Section connected label="Behind"   color="#fde047" items={behind}  forceOpen={troubleOnly}/>
-        <Section connected label="On Track" color="#00d48a" items={onTrack} forceOpen={troubleOnly}/>
-        <Section connected label="Ahead"    color="#f97316" items={ahead}   forceOpen={troubleOnly}/>
+        <Section connected label="Behind"   color="#fde047" items={behind}   forceOpen={troubleOnly}/>
+        <Section connected label="On Track" color="#00d48a" items={onTrack}  forceOpen={troubleOnly}/>
+        <Section connected label="Ahead"    color="#f97316" items={ahead}    forceOpen={troubleOnly}/>
       </div>
     )}
-    {noActivityRows.length>0&&!troubleOnly&&(   /* hidden in Trouble mode — these rows already show in their pacing bucket; the separate stalled list would double them up */
+    {darkInfoById.size>0&&(
       <div style={{marginBottom:viewMode==="table"?4:14}}>
         <div style={{display:"flex",alignItems:"center",gap:8,padding:"6px 11px",background:lightMode?"#fffbeb":"#1a1208",border:"1px solid #fde04740",borderRadius:8,marginBottom:6,flexWrap:"wrap"}}>
-          <span style={{fontSize:11,fontWeight:800,color:lmC("#fde047"),textTransform:"uppercase",letterSpacing:"0.06em"}}>🚩 Possibly Stalled ({noActivityRows.length})</span>
-          <span style={{fontSize:10,color:lmTxtM,flex:1}}>Delivery hasn't grown since a previous-day check-in. Could be paused, finished, or just a slow day — verify, then dismiss. Dismissed stalls stay hidden until the campaign delivers again.</span>
-          <button onClick={()=>dismissAll(noActivityRows.map(r=>stallKey(r.c)))}
+          <span style={{fontSize:11,fontWeight:800,color:lmC("#fde047"),textTransform:"uppercase",letterSpacing:"0.06em"}}>🚩 Went Dark ({darkInfoById.size})</span>
+          <span style={{fontSize:10,color:lmTxtM,flex:1}}>Campaigns that stopped delivering while still in flight — flagged 🚩 on each campaign's own row below, in its pacing bucket, with how long it has been dark. Verify, then dismiss; a dismissed campaign stays hidden until it delivers again.</span>
+          <button onClick={()=>dismissAll([...darkInfoById.values()].flatMap(d=>d.keys))}
             style={{background:lightMode?"#fef9c3":"#1a2a1a",border:"1px solid #fde04760",borderRadius:4,color:lmC("#fde047"),fontSize:10,padding:"2px 10px",cursor:"pointer",fontWeight:700,whiteSpace:"nowrap"}}>
             Dismiss All
           </button>
         </div>
-        {viewMode==="table"&&<TableHeader/>}
-        {noActivityRows.map(r=>{
-          // Find the prior-day baseline for the "stalled at" display
-          const logLines = (r.c.checkInLog||"").split("\n").filter(Boolean);
-          const priorDay = logLines.map(parseLogLine).filter(Boolean).find(e => e.dateStr !== today);
-          const baselineImpr = priorDay?.impr || parseInt(r.c.lastCheckInImpr)||0;
-          const stalledAt = baselineImpr > 0 ? (baselineImpr >= 1000000 ? (baselineImpr/1000000).toFixed(1)+"M" : baselineImpr >= 1000 ? (baselineImpr/1000).toFixed(0)+"K" : String(baselineImpr)) : "0";
-          return viewMode==="table"
-            ? <div key={r.c.id} style={{position:"relative"}}>
-                <TableRow {...r}/>
-                <div style={{position:"absolute",right:106,top:"50%",transform:"translateY(-50%)",display:"flex",gap:5,alignItems:"center"}}>
-                  <span title={`Delivery hasn't grown since your last check-in — stuck at ${stalledAt} impressions. Could be paused, finished, or a slow day — verify, then dismiss.`} style={{fontSize:12,lineHeight:1,cursor:"default"}}>🚩</span>
-                  <button onClick={(e)=>{e.stopPropagation(); dismissStall(r.c);}} title="Dismiss — stays hidden until it delivers again"
-                    style={{background:lightMode?"#f8fafc":"#162236",border:"1px solid "+(lightMode?"#cbd5e1":"#334155"),borderRadius:3,color:lmTxtM,fontSize:9,padding:"1px 6px",cursor:"pointer",fontWeight:600}}>
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            : <div key={r.c.id} style={{position:"relative"}}>
-                <PacingCard {...r}/>
-                <div style={{position:"absolute",top:10,right:10,display:"flex",gap:5,alignItems:"center"}}>
-                  <span title={`Delivery hasn't grown since your last check-in — stuck at ${stalledAt} impressions. Could be paused, finished, or a slow day — verify, then dismiss.`} style={{fontSize:13,lineHeight:1,cursor:"default"}}>🚩</span>
-                  <button onClick={(e)=>{e.stopPropagation(); dismissStall(r.c);}} title="Dismiss — stays hidden until it delivers again"
-                    style={{background:lightMode?"#f1f5f9":"#162236",border:`1px solid ${lightMode?"#e2e8f0":"#334155"}`,borderRadius:4,color:lightMode?"#475569":"#7a9bbf",fontSize:10,padding:"2px 8px",cursor:"pointer",fontWeight:600}}>
-                    Dismiss
-                  </button>
-                </div>
-              </div>;
-        })}
+        {/* No rows here on purpose. Each stalled campaign is flagged where its pacing puts it,
+            so a quick scan of Behind/On Track still finds it; listing them again here is what made
+            every stall show up twice. */}
       </div>
     )}
     {/* No Impressions + Off Campaigns — rendered in the SAME connected bordered table as the active
@@ -14425,6 +14452,18 @@ no delivery for {q.darkDays} days{q.lastDisp?` · last delivered ${q.lastDisp}`:
         }}
       />
     )}
+    {/* Clear-metrics confirm modal — the ✕ on a pacing row */}
+    {clearPendingId!=null && (()=>{
+      const _cc = campaigns.find(c => String(c.id) === String(clearPendingId));
+      return !_cc ? null : (
+        <ClearMetricsModal
+          campaign={_cc}
+          lightMode={lightMode}
+          onCancel={()=>setClearPendingId(null)}
+          onConfirm={()=>{ onClearMetrics(_cc.id); setClearPendingId(null); }}
+        />
+      );
+    })()}
     {/* Clear-line confirm modal */}
     {clearTarget && (
       <ClearLineModal
@@ -14442,6 +14481,64 @@ no delivery for {q.darkDays} days{q.lastDisp?` · last delivered ${q.lastDisp}`:
 }
 
 // ─── ClearLineModal — small confirm dialog before removing a breakdown line ──
+// Confirming the campaign-level clear used to be a second click on the same button, which a
+// double-click defeats: the second click lands on the confirm before you have read it. This asks
+// in a dialog instead, away from the pointer, and states what goes.
+function ClearMetricsModal({ campaign, lightMode, onCancel, onConfirm }) {
+  const _lm = lightMode, c = campaign;
+  const impr  = parseInt(c.impressions) || 0;
+  const spend = parseFloat(c.spend) || 0;
+  const views = parseInt(c.videoViews) || 0;
+  const maps  = countMappingsForCampaign(c.id);
+  React.useEffect(()=>{
+    const onKey = e => { if(e.key === "Escape") onCancel(); };
+    window.addEventListener("keydown", onKey);
+    return ()=>window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+  return (
+    <div style={{position:"fixed",inset:0,background:"#000c",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}
+      onClick={e=>{if(e.target===e.currentTarget)onCancel();}}>
+      <div style={{background:_lm?"#ffffff":"#0c1625",border:`1px solid ${_lm?"#fca5a5":"#7f1d1d"}`,borderRadius:11,width:"100%",maxWidth:470,boxShadow:"0 10px 40px rgba(0,0,0,.5)"}}>
+        <div style={{padding:"16px 20px",borderBottom:`1px solid ${_lm?"#fee2e2":"#3a0010"}`,background:_lm?"#fef2f2":"#1a0808"}}>
+          <div style={{fontSize:14,fontWeight:800,color:_lm?"#991b1b":"#fca5a5",display:"flex",alignItems:"center",gap:8}}>
+            <span style={{fontSize:16}}>⚠️</span>
+            Clear this month's metrics?
+          </div>
+        </div>
+        <div style={{padding:"16px 20px"}}>
+          <div style={{fontSize:12,color:_lm?"#475569":"#a8c4e0",lineHeight:1.5,marginBottom:12}}>
+            This wipes the delivery recorded against{" "}
+            <strong style={{color:_lm?"#0f172a":"#d8eaf8"}}>{(c.campaignName||"").trim()}</strong> for this month.
+          </div>
+          <div style={{background:_lm?"#f8fafc":"#0a1320",border:`1px solid ${_lm?"#e2e8f0":"#1a2744"}`,borderRadius:6,padding:"8px 12px",fontSize:11,color:_lm?"#475569":"#a8c4e0",display:"flex",gap:10,flexWrap:"wrap"}}>
+            <span><strong style={{color:_lm?"#0f172a":"#d8eaf8"}}>{impr.toLocaleString()}</strong> impr</span>
+            {views > 0 && <span>· <strong style={{color:"#a3bffa"}}>{views.toLocaleString()}</strong> views</span>}
+            {spend > 0 && <span>· <strong style={{color:"#f472b6"}}>${Math.round(spend).toLocaleString()}</strong> spend</span>}
+          </div>
+          <div style={{fontSize:11,color:_lm?"#475569":"#a8c4e0",marginTop:10,lineHeight:1.5}}>
+            {maps > 0
+              ? <>It also forgets the <strong style={{color:_lm?"#0f172a":"#d8eaf8"}}>{maps}</strong> platform {maps===1?"line":"lines"} mapped to this campaign, so the next check-in asks you where {maps===1?"it belongs":"they belong"} — that is how you re-point a wrong mapping.</>
+              : <>No platform lines are mapped to this campaign, so nothing changes about future check-ins.</>}
+          </div>
+          <div style={{fontSize:10,color:_lm?"#94a3b8":"#4d6e8a",marginTop:10,fontStyle:"italic"}}>
+            Re-drop the file in Quick Check-in to put the numbers back.
+          </div>
+        </div>
+        <div style={{padding:"12px 20px",borderTop:`1px solid ${_lm?"#e2e8f0":"#1a2744"}`,display:"flex",gap:8,justifyContent:"flex-end"}}>
+          <button onClick={onCancel} autoFocus
+            style={{background:"none",border:`1px solid ${_lm?"#cbd5e1":"#334155"}`,borderRadius:7,padding:"7px 14px",color:_lm?"#475569":"#94a3b8",fontSize:12,cursor:"pointer",fontWeight:600}}>
+            Cancel
+          </button>
+          <button onClick={onConfirm}
+            style={{background:_lm?"#dc2626":"#7f1d1d",border:`1px solid ${_lm?"#dc2626":"#b91c1c"}`,borderRadius:7,padding:"7px 14px",color:"#fff",fontSize:12,cursor:"pointer",fontWeight:700}}>
+            Clear metrics
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ClearLineModal({ target, fromCampaign, lightMode, onCancel, onConfirm }) {
   const _lm = lightMode;
   const line = target.line;
@@ -18566,6 +18663,15 @@ function unrejectPair(line, campId){
   writeRejections(r);
 }
 
+function countMappingsForCampaign(campId){
+  if(campId == null) return 0;
+  try{
+    const maps = JSON.parse(localStorage.getItem(CSV_MAPPINGS_KEY) || "{}");
+    const want = String(campId);
+    return Object.keys(maps).filter(k => maps[k] && String(maps[k].campId) === want).length;
+  }catch(e){ return 0; }
+}
+
 function forgetMappingsForCampaign(campId){
   if(campId == null) return 0;
   try{
@@ -22268,7 +22374,7 @@ function MonthMetricsEditor({ monthLabel, platform, isCPV, rate, modeledCpm, cur
   );
 }
 
-function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=()=>{}, onLockCampaign=()=>{}, onSetRate=()=>{}, onSetDeviceSurcharge=()=>{}, onSetMonthMetrics=()=>{}, onCloseoutFlight=()=>{}, monthResetAvailable=false, onCloseMonth=()=>{}, confirm=async()=>true, onRevenueSummary=()=>{} }) {
+function RevenueDashboard({ campaigns=[], monthPnl=null, onFinalizeMonth=()=>{}, onEdit=()=>{}, onLock=()=>{}, onLockCampaign=()=>{}, onSetRate=()=>{}, onSetDeviceSurcharge=()=>{}, onSetMonthMetrics=()=>{}, onCloseoutFlight=()=>{}, monthResetAvailable=false, onCloseMonth=()=>{}, confirm=async()=>true, onRevenueSummary=()=>{} }) {
   // Revenue tab filter/sort state persists to localStorage so the view sticks
   // across sessions. Same pattern as Pacing/Campaigns tabs. focusMonth is
   // intentionally NOT persisted — it's typically the current month and would be
@@ -22460,6 +22566,11 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
     // just gets its delivery written — it drops off because it now has delivery, and must stay
     // eligible to be updated again on later check-ins.
     if (row.kind !== "open") onCloseoutFlight(c.id);
+    // A still-open line isn't a closed flight, so it keeps taking check-in updates — but pressing Save
+    // here IS the confirmation that these are the month's numbers, so record that and let it leave the
+    // list. Without this a confirmed ZERO ("this one never ran") looked identical to "not filled in yet"
+    // — the unfilled test is delivery > 0 — so the row saved and then stubbornly stayed put.
+    else onFinalizeMonth(c.id, targetMonth);
     setCloseoutDrafts(p => { const n = { ...p }; delete n[c.id]; return n; });
     // ── Confirmation — tell the user exactly what was recorded and where (so a whole-flight reconcile
     //    whose revenue is capped at goal, or split across earlier months, doesn't read as "nothing saved").
@@ -22477,8 +22588,10 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
           + ` saved & 🔒 archived · revenue $${Math.round(revAmt).toLocaleString()}`
           + (capped ? ` (capped at ${goalU.toLocaleString()} goal — booked across the flight's months)` : ` (booked across the flight's months)`));
       } else {
-        setCloseoutMsg(`✓ ${c.campaignName.trim()} — ${moName}: ${enteredUnits.toLocaleString()} ${uLabel}`
-          + (enteredSpend!=null ? ` · $${Math.round(enteredSpend).toLocaleString()} spend` : "") + " saved.");
+        setCloseoutMsg(enteredUnits === 0 && !enteredSpend
+          ? `✓ ${c.campaignName.trim()} — ${moName}: recorded as no delivery. It leaves the list.`
+          : `✓ ${c.campaignName.trim()} — ${moName}: ${enteredUnits.toLocaleString()} ${uLabel}`
+            + (enteredSpend!=null ? ` · $${Math.round(enteredSpend).toLocaleString()} spend` : "") + " saved.");
       }
     })();
     return true;
@@ -23370,6 +23483,7 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onEdit=()=>{}, onLock=(
         // entry "didn't save." Treat entered delivery (impressions, or views for CPV) as handled too:
         // the revenue is now real, and the leftover spend gap is nagged separately (the "N% has spend
         // data" banner + the data-gap audit). SEM has no impression delivery, so it's exempt from this.
+        if (c.monthFinalized && c.monthFinalized[activeMonth]) return false;   // finals entered by hand — zero counts
         if (c.platform !== "SEM") {
           const deliv = dealBasis(c) === "CPV" ? actualViewsForMonth(c, activeMonth) : actualImprForMonth(c, activeMonth);
           if (deliv != null && deliv > 0) return false;
@@ -31057,6 +31171,15 @@ function AppInner() {
               }
             } catch {}
             addLog({ type:"edited", campaignName:c.campaignName, partner:c.mediaPartner, platform:c.platform, detail:`Corrected ${month} numbers from Revenue tab`, campaignId:id, prevSnapshot:null });
+          }}
+          onFinalizeMonth={(id, month)=>{
+            // Records that the user entered this month's final numbers for a still-open line, so the
+            // unfilled reminder stops listing it. Per-month, not a flight close-out: the line keeps
+            // running and later check-ins still update it.
+            const stamp = getToday();
+            const mark = x => String(x.id)===String(id) ? {...x, monthFinalized:{...(x.monthFinalized||{}), [month]:stamp}} : x;
+            setCampaigns(cs=>cs.map(mark));
+            setArchive(as=>as.map(mark));
           }}
           onCloseoutFlight={(id)=>{
             // Stamp a flight closed-out (today, on/after its end date) so it leaves the close-out queue.
