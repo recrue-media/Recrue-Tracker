@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/30/2026c";
+const APP_VERSION = "12/30/2026d";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -448,7 +448,14 @@ async function bootHydrateKv(){
     // LINKEDIN, CSCTV…) fell back to the gray default everywhere, including the check-in picker badge (Austin).
     // Now that the store is hydrated, re-merge them in place so the real colors apply app-wide. Guarded so a
     // bad config can never break hydration.
-    try{ const _cp=loadCustomPlatforms(); if(_cp){ if(_cp.colors) Object.assign(PLT_COLORS,_cp.colors); if(_cp.vendors) Object.assign(PLATFORM_VENDOR,_cp.vendors); } }catch(e){}
+    try{ const _cp=loadCustomPlatforms(); if(_cp){ if(_cp.colors) Object.assign(PLT_COLORS,_cp.colors); if(_cp.vendors) Object.assign(PLATFORM_VENDOR,_cp.vendors);
+      // ALL_PLATFORMS was frozen from the same empty store, and only the colors/vendors above were being
+      // re-merged — so a custom platform kept its color on existing campaigns but vanished from every
+      // PICKER (Add/Edit Campaign, Move line, the IO review modal), which read the frozen roster. That is
+      // why TDBP showed the user's green yet could not be chosen by hand. Re-merge the codes too.
+      if(Array.isArray(_cp.platforms)) _cp.platforms.forEach(_p=>{ if(_p && !ALL_PLATFORMS.includes(_p)) ALL_PLATFORMS.push(_p); });
+    } }catch(e){}
+    try{ retireLinkedinDuplicate(); }catch(e){}
     db.close();
     try{ if(navigator.storage && navigator.storage.persist) navigator.storage.persist(); }catch(e){}
   }catch(e){ _idbAvailable=false; } // IDB unavailable → shim falls back to window.localStorage (old behavior, 5MB cap)
@@ -648,6 +655,39 @@ function purgeAmbioLeftovers() {
 }
 try { purgeAmbioLeftovers(); } catch {}
 
+// One-time cleanup: "LINKEDIN" was a CUSTOM platform added before LI became a built-in, so the two
+// sat side by side in every picker meaning the same thing. Nothing in the app writes "LINKEDIN" any
+// more — all three LinkedIn paths (IO parser, receipt parser, AMB IO) emit "LI" — so it is a dead
+// duplicate. Dropping it alone would orphan the campaigns still stamped with it, so move those to LI
+// first, then retire the code. Runs AFTER hydration (see bootHydrateKv), because before that the
+// store is empty and there would be nothing to migrate.
+function retireLinkedinDuplicate() {
+  try {
+    const cfg = loadCustomPlatforms();
+    if (!cfg || !Array.isArray(cfg.platforms) || !cfg.platforms.includes("LINKEDIN")) return 0;
+    let moved = 0;
+    [STORAGE_KEY, ARCHIVE_KEY].forEach(key => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return;
+        const rows = JSON.parse(raw);
+        if (!Array.isArray(rows)) return;
+        let touched = false;
+        rows.forEach(r => { if (r && r.platform === "LINKEDIN") { r.platform = "LI"; moved++; touched = true; } });
+        if (touched) localStorage.setItem(key, JSON.stringify(rows));
+      } catch (e) {}
+    });
+    cfg.platforms = cfg.platforms.filter(x => x !== "LINKEDIN");
+    if (cfg.colors)  delete cfg.colors.LINKEDIN;
+    if (cfg.vendors) delete cfg.vendors.LINKEDIN;
+    saveCustomPlatforms(cfg);
+    const i = ALL_PLATFORMS.indexOf("LINKEDIN");
+    if (i > -1) ALL_PLATFORMS.splice(i, 1);
+    try { console.info(`[Zeus] Retired duplicate LINKEDIN platform — ${moved} campaign(s) moved to LI`); } catch {}
+    return moved;
+  } catch (e) { return 0; }
+}
+
 // Per-campaign fields that hold DELIVERY DETAIL rather than the campaign itself. These are what
 // actually grow without bound: a snapshot carries `breakdown`/`priorBreakdown` (one row per ad line,
 // per drop), creativeReport carries one row per AD, and metricSeries carries a reading per day.
@@ -844,7 +884,10 @@ const initialCampaigns = []; // A fresh install starts EMPTY.
 // an existing user is unaffected either way, because the seed is only the fallback when storage is
 // empty (see STORAGE_KEY below), so it buys nothing and costs a client-confidentiality breach.
 
-const ALL_PLATFORMS_DEFAULT = ["FB","FBV","DSP","CTV","GCTV","PCTV","AECTV","OTT","OTTD","SP","SEM","TD","TDV","TDA","NFLX","HULU","DSNY","AMZN","PCOK","TT","IG","LI","YT","EMAIL"];
+// TDBP (Trade Desk blended premium) and AMZNR (Amazon Run of Network) are emitted by the IO
+// receipt parser, so they must be first-class platforms. While they were missing here they could
+// not be picked by hand in Add/Edit Campaign and had no default colour or vendor group.
+const ALL_PLATFORMS_DEFAULT = ["FB","FBV","DSP","CTV","GCTV","PCTV","AECTV","OTT","OTTD","SP","SEM","TD","TDV","TDA","TDBP","NFLX","HULU","DSNY","AMZN","AMZNR","PCOK","TT","IG","LI","YT","EMAIL"];
 const CUSTOM_PLATFORMS_KEY = "campaign-tracker-custom-platforms";
 const CUSTOM_BENCHMARKS_KEY = "campaign-tracker-zeus-benchmarks";
 
@@ -985,6 +1028,7 @@ const PLATFORM_VENDOR_DEFAULT = {
   TD:"The Trade Desk", TDV:"The Trade Desk", TDA:"The Trade Desk",
   // Streaming CTV flavors Recrue buys through The Trade Desk → roll up under it in the Revenue breakdown.
   NFLX:"The Trade Desk", HULU:"The Trade Desk", DSNY:"The Trade Desk", AMZN:"The Trade Desk", PCOK:"The Trade Desk",
+  AMZNR:"The Trade Desk", TDBP:"The Trade Desk",   // Amazon Run of Network · blended premium video
   CTV:"TVsci",    OTT:"TVsci",  OTTD:"TVsci",
   GCTV:"Madhive", PCTV:"Madhive", AECTV:"Madhive", // Audience Extension TV — a Madhive product
   DSP:"DSP", SP:"Snapchat", TT:"TikTok", LI:"LinkedIn", EMAIL:"Email",
@@ -1516,10 +1560,10 @@ const buildSearchTerms = (chips, live) => {
   return { include, exclude };
 };
 const PLT_COLORS_DEFAULT = {
-  SEM:"#b91c1c", TD:"#00ffb3", TDV:"#00d48a", TDA:"#a78bfa",
+  SEM:"#b91c1c", TD:"#00ffb3", TDV:"#00d48a", TDA:"#a78bfa", TDBP:"#14b8a6",
   DSP:"#7dd3fc", FB:"#f472b6", FBV:"#a855f7",
   CTV:"#a8c4e0", GCTV:"#94a3b8", PCTV:"#64748b", AECTV:"#c084fc", OTT:"#6b7280", OTTD:"#003a5c",
-  NFLX:"#e50914", HULU:"#1ce783", DSNY:"#113ccf", AMZN:"#00a8e1", PCOK:"#ff4d4d",
+  NFLX:"#e50914", HULU:"#1ce783", DSNY:"#113ccf", AMZN:"#00a8e1", AMZNR:"#0e7490", PCOK:"#ff4d4d",
   YT:"#6effd8", SP:"#fde047", EMAIL:"#f97316", TT:"#7a9bbf",
   IG:"#e1306c", LI:"#0a66c2", default:"#4d6e8a"
 };
@@ -26948,7 +26992,9 @@ function IODraftReviewModal({ drafts, meta, lightMode, existingPartners, onAppro
     setEditStates(es => es.map((d, i) => i === idx ? {...d, [field]: value} : d));
   }
 
-  const platformOptions = ["FB","FBV","IG","DSP","TD","TDV","TDA","CTV","OTT","OTTD","SP","SEM","YT","TT","EMAIL"];
+  // Every platform, in picker order — this was a second hard-coded list and it had drifted, so a
+  // draft the parser read as GCTV/PCTV/AECTV/TDBP/LinkedIn could not be re-picked here by hand.
+  const platformOptions = sortPlatforms([...ALL_PLATFORMS]);
 
   return (
     <div style={{position:"fixed",inset:0,background:"#000c",zIndex:9999,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}
