@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/30/2026b";
+const APP_VERSION = "12/30/2026c";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -3679,6 +3679,14 @@ function parseReceiptIO(text, fileName){
   function platformOf(tac){
     const s=(tac||"").toLowerCase();
     if(/\bsem\b|paid search|search engine marketing/.test(s)) return "SEM";
+    // Any "blend" line is the TradeDesk blended-premium buy: the receipts have called it
+    // "Blended Premium Channel" and "Platform Video Blend", and it lists the premium networks
+    // (Netflix, Hulu, Peacock, HBO Max, Disney+, …) underneath. Must beat the per-network rules
+    // below, which would otherwise never see it, and the generic CTV rule.
+    if(/\bblend(ed)?\b/.test(s)) return "TDBP";
+    // Email Marketing — the receipt heads the section "Email Marketing" but the line directly
+    // above "Start and End" is the drop count ("One Drop", "Two Drops"), so match both.
+    if(/\bemail\b|^\s*(one|two|three|four|five|six|\d+)\s+drops?\s*$/.test(s)) return "EMAIL";
     if(/instream|in-?stream|pre-?roll/.test(s)) return "TDV";                 // Trade Desk video
     // Social tactics. Video before static so "Meta Video" lands on FBV (the video platform), not FB.
     if(/(meta|facebook|\bfb\b)[^a-z]*video|video[^a-z]*(meta|facebook|\bfb\b)/.test(s)) return "FBV";
@@ -14336,15 +14344,28 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
         }
         return !flightGoalLabel(c);
       };
-      const names = [...new Set(campaigns.filter(c => inOther(c)
-          && campaignMatchesTerms(c, searchTermsActive)
-          && (fPartner==="all"||c.mediaPartner===fPartner)
-          && (fPlatforms.size===0||fPlatforms.has(c.platform))
-        ).map(c=>(c.campaignName||"").trim()).filter(Boolean))];
-      if(!names.length) return null;
+      // Count what the other tab will ACTUALLY render — its whole filter chain, not just the search.
+      // Mirroring only search/partner/platform promised rows that Status, freshness, Exclude Goal Hit
+      // or Trouble then hid, so the jump landed on an empty list ("1 in Flights →" with nothing there).
+      // Building from allRows/offRows also drops NOT-STARTED campaigns on purpose: that section is not
+      // view-scoped, so those already show in the tab the user is on and switching gains them nothing.
+      const otherRows = [...allRows, ...offRows].filter(r =>
+             inOther(r.c)
+          && structPass(r.c)
+          && statusPass(r)
+          && excludeGoalHitPass(r)
+          && (!troubleOnly || (rowIsTrouble(r) && reasonPass(r))));
+      if(!otherRows.length) return null;
+      // The button counts ROWS, because that is what the other tab lists — counting unique names
+      // undercounted a client with several lines under one name (3 BriteStar lines, 2 names → "2").
+      // The tooltip still lists each name once, with its line count where it has more than one.
+      const counts = new Map();
+      otherRows.forEach(r => { const n=(r.c.campaignName||"").trim(); if(n) counts.set(n,(counts.get(n)||0)+1); });
+      const names = [...counts.keys()];
+      const rowCount = otherRows.length;
       // Short & sweet (matches the Ambio banner): amber strip + one compact button; the matched names
       // move to the button's hover tooltip instead of being listed inline.
-      const title = names.slice(0,15).map(n=>"• "+n).join("\n")+(names.length>15?`\n…and ${names.length-15} more`:"");
+      const title = names.slice(0,15).map(n=>"• "+n+(counts.get(n)>1?` (${counts.get(n)} lines)`:"")).join("\n")+(names.length>15?`\n…and ${names.length-15} more`:"");
       return (
         <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginBottom:12,
           background:lightMode?"#fffbeb":"#2a2410",border:`1px solid ${lightMode?"#fde68a":"#5c4d16"}`,borderRadius:8,padding:"7px 12px"}}>
@@ -14355,7 +14376,7 @@ function PacingDashboard({ campaigns=[], dateRange={preset:"mtd"}, setDateRange=
               background: otherIsLife ? (lightMode?"#e0f2fe":"#052e2a") : (lightMode?"#dcfce7":"#002e24"),
               border:`1px solid ${otherIsLife ? (lightMode?"#7dd3fc":"#0e5a52") : (lightMode?"#86efac":"#0e5a3e")}`,
               color: otherIsLife ? (lightMode?"#0369a1":"#7dd3fc") : (lightMode?"#047857":"#00e5a0")}}>
-            {otherIsLife ? "✈" : "📅"} {names.length} in {otherIsLife ? "Flights" : "This Month"} →
+            {otherIsLife ? "✈" : "📅"} {rowCount} in {otherIsLife ? "Flights" : "This Month"} →
           </button>
         </div>
       );
