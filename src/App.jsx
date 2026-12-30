@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/30/2026a";
+const APP_VERSION = "12/30/2026b";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -2102,6 +2102,53 @@ function flightGoalLabel(c) {
 // "125K/Mo") if present, otherwise the current pacing month's prorated share of the TOTAL contract
 // Goal (for flight-spanning campaigns entered with a total Goal + flight dates but no monthly goal).
 // "YYYY-MM" for a Date — the key a goal schedule is resolved by, so Nov 2026 and Nov 2027 stay apart.
+// Compact goal-schedule label for the Campaigns tab.
+// A multi-month schedule is only ever read in that tab to answer "what am I buying right now",
+// but the cell rendered note1 verbatim, so a flight that began in July showed "333K Jul 333K Aug
+// 333K Sep ..." and the current month fell off the end of a 180px cell. Show this month and next;
+// the full month-by-month list is in the campaign's popover.
+function goalScheduleBrief(note1, now) {
+  const sched = parseGoalSchedule(note1);
+  if (!sched.hasSchedule) return null;          // "95K/Mo" and the like are already short enough
+  const base = now || pacingNow();
+  const parts = [];
+  for (const k of [0, 1]) {
+    const d  = new Date(base.getFullYear(), base.getMonth() + k, 1);
+    const v  = parseMonthlyGoal(note1, ymOfDate(d));
+    if (v == null) continue;                    // schedule doesn't reach this month
+    const mo = d.toLocaleString("en-US", { month: "short" });
+    parts.push(v === 0 ? `off ${mo}` : `${fmtNum(v)} ${mo}`);
+  }
+  const all = goalScheduleMonths(note1);
+  if (!parts.length) {
+    // The schedule names neither this month nor next — the flight is over, or hasn't started.
+    // Show the one month that matters rather than falling back to the whole string.
+    const nowYm = ymOfDate(base);
+    const upcoming = all.find(m => m.ym && m.ym > nowYm);
+    const pick = upcoming || all[all.length - 1];
+    if (!pick) return null;
+    const lbl = String(pick.label).split(" ")[0];
+    const amt = pick.amount === 0 ? "off" : fmtNum(pick.amount);
+    return { text: `${upcoming ? "next" : "ended"} ${amt} ${lbl}`, more: Math.max(0, all.length - 1) };
+  }
+  const total = all.length || Object.keys(sched.byYm || {}).length || (sched.order || []).length;
+  return { text: parts.join(" \u00b7 "), more: Math.max(0, total - parts.length) };
+}
+
+// Every month the schedule names, in order, for the popover breakdown.
+function goalScheduleMonths(note1) {
+  const sched = parseGoalSchedule(note1);
+  if (!sched.hasSchedule) return [];
+  const MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const ym  = sched.byYm || {};
+  if (Object.keys(ym).length) {
+    return Object.keys(ym).sort().map(k => ({
+      label: `${MON[parseInt(k.slice(5,7),10)-1]} ${k.slice(2,4)}`, amount: ym[k], ym: k }));
+  }
+  return (sched.order || []).map(o => ({
+    label: MON[o.idx], amount: sched.byMonth[o.idx], ym: null }));
+}
+
 function ymOfDate(d){ const x = d || new Date(); return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,"0")}`; }
 function effectiveMonthlyGoal(c) {
   if (!c) return 0;
@@ -5288,6 +5335,35 @@ function CampaignNameCell({ c, reminders = [], onManageReminders = () => {}, onA
           <div style={{ padding: "9px 12px", borderBottom: `1px solid ${_lm ? "#f1f5f9" : "#0e1828"}`, background: _lm ? "#f8fafc" : "#0a1422" }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: _lm ? "#0f172a" : "#edf4ff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{nm}</div>
           </div>
+          {/* Goal schedule — the full month-by-month list. The Campaigns cell only has room for
+              this month and next, so a flight with a long schedule is read in full here. */}
+          {(()=>{
+            const months = goalScheduleMonths(c.note1);
+            if (!months.length) return null;
+            const nowYm = ymOfDate(pacingNow());
+            const nowIdx = pacingNow().getMonth();
+            return (
+              <div style={{ padding: "10px 12px", borderBottom: `1px solid ${_lm ? "#f1f5f9" : "#0e1828"}` }}>
+                <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: "0.06em", textTransform: "uppercase", color: _lm ? "#475569" : "#7a9bbf", marginBottom: 6 }}>
+                  📅 Goal schedule
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: 150, overflowY: "auto" }}>
+                  {months.map((m, i) => {
+                    const isNow = m.ym ? m.ym === nowYm
+                      : ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"].indexOf(m.label) === nowIdx;
+                    return (
+                      <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: 11,
+                        color: isNow ? (_lm ? "#0891b2" : "#00d9ff") : (_lm ? "#475569" : "#a8c4e0"),
+                        fontWeight: isNow ? 800 : 400 }}>
+                        <span>{m.label}{isNow ? " · now" : ""}</span>
+                        <span>{m.amount === 0 ? "off" : fmtNum(m.amount)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
           {/* Reminders */}
           <div style={{ padding: "10px 12px", borderBottom: `1px solid ${_lm ? "#f1f5f9" : "#0e1828"}` }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
@@ -31753,7 +31829,11 @@ function AppInner() {
                                   if(!(c.note1&&c.note1.trim())) return null;
                                   return (
                                     <div style={{display:"flex",alignItems:"center",gap:5,marginTop:2,paddingLeft:12,flexWrap:"wrap"}}>
-                                      <div style={{fontSize:11,color:lightMode?"#0891b2":"#00d9ff",fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:180}}>{c.note1.trim()}</div>
+                                      {(()=>{ const br = goalScheduleBrief(c.note1); return (
+                                        <div title={c.note1.trim()} style={{display:"flex",alignItems:"baseline",gap:4,maxWidth:200,overflow:"hidden"}}>
+                                          <span style={{fontSize:11,color:lightMode?"#0891b2":"#00d9ff",fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{br ? br.text : c.note1.trim()}</span>
+                                          {br && br.more > 0 && <span style={{fontSize:9,color:lightMode?"#94a3b8":"#4d6e8a",whiteSpace:"nowrap",flexShrink:0}}>+{br.more}</span>}
+                                        </div>); })()}
                                       {dtChip}
                                     </div>
                                   );
@@ -31762,7 +31842,7 @@ function AppInner() {
                               </TD>
                               <TD><StatusBadge status={c.status}/></TD>
                               <TD><span style={{fontSize:12,color:(PLT[c.platform]||PLT.default),fontWeight:700}}>{c.platform}</span></TD>
-                              <TD><span style={{fontSize:11,color:lightMode?"#475569":"#7a9bbf"}}>{c.note1||"—"}</span>{(()=>{ const p=crossMonthFlightPacing(c) || computeMonthlyPacing(c, resolveMetrics(c,dateRange.preset), c.note1); return p ? <span title={`${(p.pct*100).toFixed(0)}% of ${p.flightBasis?"flight":getPeriodLabel(dateRange.preset)} goal · ${p.label}`} style={{fontSize:10,fontWeight:700,color:lmCol(p.color),display:"block",marginTop:2}}>{Math.round(p.pct*100)}% {p.flightBasis?"flight":"mo"} pace</span> : null; })()}</TD>
+                              <TD><span title={c.note1||""} style={{fontSize:11,color:lightMode?"#475569":"#7a9bbf"}}>{(()=>{ const br=goalScheduleBrief(c.note1); return br ? (br.more>0 ? `${br.text} +${br.more}` : br.text) : (c.note1||"—"); })()}</span>{(()=>{ const p=crossMonthFlightPacing(c) || computeMonthlyPacing(c, resolveMetrics(c,dateRange.preset), c.note1); return p ? <span title={`${(p.pct*100).toFixed(0)}% of ${p.flightBasis?"flight":getPeriodLabel(dateRange.preset)} goal · ${p.label}`} style={{fontSize:10,fontWeight:700,color:lmCol(p.color),display:"block",marginTop:2}}>{Math.round(p.pct*100)}% {p.flightBasis?"flight":"mo"} pace</span> : null; })()}</TD>
                               <TD><span style={{fontSize:11,color:lightMode?"#64748b":"#4d6e8a"}}>{c.startDate?fmtDate(c.startDate):"—"}</span></TD>
                               <TD><EndChip d={c.endDate}/></TD>
                               <TD>
@@ -31878,7 +31958,11 @@ function AppInner() {
                             if(!(c.note1&&c.note1.trim())) return null;
                             return (
                               <div style={{display:"flex",alignItems:"center",gap:5,marginTop:3,flexWrap:"wrap"}}>
-                                <div style={{fontSize:11,color:lightMode?"#0891b2":"#00d9ff",fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:180}} title={c.note1}>{c.note1.trim()}</div>
+                                {(()=>{ const br = goalScheduleBrief(c.note1); return (
+                                  <div title={c.note1} style={{display:"flex",alignItems:"baseline",gap:4,maxWidth:200,overflow:"hidden"}}>
+                                    <span style={{fontSize:11,color:lightMode?"#0891b2":"#00d9ff",fontWeight:700,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{br ? br.text : c.note1.trim()}</span>
+                                    {br && br.more > 0 && <span style={{fontSize:9,color:lightMode?"#94a3b8":"#4d6e8a",whiteSpace:"nowrap",flexShrink:0}}>+{br.more}</span>}
+                                  </div>); })()}
                                 {dtChip}
                               </div>
                             );
