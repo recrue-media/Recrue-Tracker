@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/30/2026d";
+const APP_VERSION = "12/31/2026a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -6607,7 +6607,15 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
             const _cpmFromHistory = _isMadhive && _cpm<=0 && _effCpm>0;   // modeling off a derived CPM, not the line's own
             const _madhiveModel = _isMadhive && _effCpm>0;   // Madhive with a CPM (own or carried) → spend auto-models from impressions
             const _autoSpend = _isDSP || _madhiveModel;      // spend is not hand-entered
-            const spendOf = (mo)=> _madhiveModel ? ((moVal(mo).i||0)/1000*_effCpm) : (moVal(mo).s||0);
+            // A LOCKED month is closed and already reported, so it keeps the spend it was closed with.
+            // Without this, typing a CPM for THIS month re-priced every earlier month too (one _effCpm
+            // drives them all): Prairieland's locked Nov showed $180 against books that said $172.
+            const _lockedSpend = (mo)=>{ const r=recByMo[mo]; return (monthLocks && monthLocks[mo] && r && (r.s||0)>0) ? r.s : null; };
+            const spendOf = (mo)=>{
+              if(!_madhiveModel) return moVal(mo).s||0;
+              const frozen=_lockedSpend(mo); if(frozen!=null) return frozen;
+              return (moVal(mo).i||0)/1000*_effCpm;
+            };
             const _lifeUnits=flightMonths.reduce((s,mo)=>s+unitOf(mo),0);
             const _lifeSpend=flightMonths.reduce((s,mo)=>s+spendOf(mo),0);
             const _lifeBill=_goalU>0?Math.min(_lifeUnits,_goalU):_lifeUnits;
@@ -6619,7 +6627,13 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
             // Modeled spend writes null so the engine models it (DSP from its configured CPM; Madhive from the
             // line's OWN CPM). But when Madhive models off a DERIVED CPM the line has no CPM of its own, so the
             // engine would read it as pending — write the computed spend instead so it actually books.
-            const saveMonth=(mo)=>{ if(!onSetMonthMetrics) return; const v=moVal(mo); const sp = _isDSP ? null : (_madhiveModel ? (_cpmFromHistory ? spendOf(mo) : null) : v.s); onSetMonthMetrics(f.id, mo, { impr: v.i, views: v.vv, spend: sp }); };
+            // Writing spend:null hands the month to the engine to model from the line's CPM — fine for an
+            // open month, but for a LOCKED one that would discard the figure it was closed with and re-price
+            // it at today's CPM. Write the closed figure back instead so the month stays put.
+            const saveMonth=(mo)=>{ if(!onSetMonthMetrics) return; const v=moVal(mo);
+              const frozen = _madhiveModel ? _lockedSpend(mo) : null;
+              const sp = _isDSP ? null : (_madhiveModel ? (frozen!=null ? frozen : (_cpmFromHistory ? spendOf(mo) : null)) : v.s);
+              onSetMonthMetrics(f.id, mo, { impr: v.i, views: v.vv, spend: sp }); };
             const cellInput = {background:_lm?"#ffffff":"#06120f",border:`1px solid ${_lm?"#cbd5e1":"#24364f"}`,borderRadius:5,padding:"5px 8px",color:_lm?"#0f172a":"#d8eaf8",fontSize:12,width:"100%",fontFamily:"inherit",outline:"none",boxSizing:"border-box"};
             // A LIFETIME-total edit books the balance into the END month (last flight month). Locked months are
             // patched surgically (just that one line), so this works even when the end month is locked.
@@ -6633,7 +6647,7 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
               const balance = isS ? Math.max(0,+(entered-otherSum).toFixed(2)) : Math.max(0, entered-otherSum);
               const nv = { ...moVal(lifeTarget), [uf]: balance };
               setMonthEdits(prev=>({ ...prev, [lifeTarget]: nv }));
-              if(onSetMonthMetrics) onSetMonthMetrics(f.id, lifeTarget, { impr:nv.i, views:nv.vv, spend: _isDSP ? null : (_madhiveModel ? (_cpmFromHistory ? (nv.i/1000*_effCpm) : null) : nv.s) });
+              if(onSetMonthMetrics) onSetMonthMetrics(f.id, lifeTarget, { impr:nv.i, views:nv.vv, spend: _isDSP ? null : (_madhiveModel ? (_lockedSpend(lifeTarget)!=null ? _lockedSpend(lifeTarget) : (_cpmFromHistory ? (nv.i/1000*_effCpm) : null)) : nv.s) });
             };
             const lifeImprBox={background:_lm?"#ffffff":"#05140f",border:`1px solid ${_lm?"#10b981":"#0f5132"}`,borderRadius:6,padding:"3px 8px",color:_lm?"#065f46":"#00e5a0",fontSize:16,fontWeight:800,width:118,outline:"none",fontFamily:"inherit"};
             const lifeSpendBox={background:_lm?"#ffffff":"#05140f",border:`1px solid ${_lm?"#cbd5e1":"#24364f"}`,borderRadius:6,padding:"3px 8px",color:_lm?"#0f172a":"#d8eaf8",fontSize:13,fontWeight:700,width:92,outline:"none",fontFamily:"inherit"};
@@ -6674,7 +6688,8 @@ function Modal({ campaign, onSave, onClose, isNew, partners=[], reminders=[], se
                           <div style={{padding:"4px 8px"}}>{_isDSP
                             ? <span style={{fontSize:11,color:_lm?"#d97706":"#caa46a"}} title="DSP cost is auto-modeled from impressions">auto</span>
                             : _madhiveModel
-                              ? <span style={{fontSize:12,fontWeight:600,color:_lm?"#0d9488":"#5eb8a0"}} title={`Auto-modeled: impressions ÷ 1000 × $${_effCpm.toFixed(2)} CPM${_cpmFromHistory?" (carried from a prior month)":""}`}>${Math.round((v.i||0)/1000*_effCpm).toLocaleString()} <span style={{fontSize:9,fontWeight:600,color:_lm?"#94a3b8":"#4d6e8a"}}>auto{_cpmFromHistory?"*":""}</span></span>
+                              ? (()=>{ const _fr=_lockedSpend(mo); return (
+                                <span style={{fontSize:12,fontWeight:600,color:_fr!=null?(_lm?"#b45309":"#d9a441"):(_lm?"#0d9488":"#5eb8a0")}} title={_fr!=null?`Closed month — held at the $${_fr.toFixed(2)} it was locked with, not re-priced at today's CPM`:`Auto-modeled: impressions ÷ 1000 × $${_effCpm.toFixed(2)} CPM${_cpmFromHistory?" (carried from a prior month)":""}`}>${Math.round(spendOf(mo)).toLocaleString()} <span style={{fontSize:9,fontWeight:600,color:_lm?"#94a3b8":"#4d6e8a"}}>{_fr!=null?"locked":("auto"+(_cpmFromHistory?"*":""))}</span></span>); })()
                               : <input type="number" value={v.s||""} onChange={e=>setMoField(mo,'s',e.target.value)} onBlur={()=>saveMonth(mo)} style={locked?{...cellInput,border:`1px solid ${_lm?"#f59e0b":"#b4870f"}`}:cellInput} placeholder="—"/>}</div>
                         </div>
                       );
