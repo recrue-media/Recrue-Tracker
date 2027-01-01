@@ -376,7 +376,7 @@ const USER_INITIALS_KEY = "campaign-tracker-user-initials";
 // Build stamp shown in the footer (MM/DD/YYYY). BUMP THIS on every deploy — it's how you tell at a glance
 // which build a CM is on (each CM runs their own copy; a stale build = different math). No build step injects
 // it (in-browser Babel), so it's a hand-maintained constant.
-const APP_VERSION = "12/31/2026a";
+const APP_VERSION = "01/01/2027a";
 const USER_NAME_KEY = "campaign-tracker-user-name";
 function loadUserName(){ try{ return (localStorage.getItem(USER_NAME_KEY)||"").trim(); }catch{ return ""; } }
 function loadUserFirstName(){ return (loadUserName().split(/\s+/)[0]||""); }
@@ -19014,10 +19014,16 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // review gate instead of silently applying (see the CLOSED-ARCHIVE GUARD), and to show the "⚠ ended …"
   // badge in the review row. Flag-don't-forbid: a reused campaign stays mappable, just surfaced for a y/n.
   const memoryToClosedArchive = React.useCallback((campId) => {
-    if (!campId || !allArchivedIds.has(String(campId))) return false;
+    if (!campId) return false;
     const c = fullPool.find(x => String(x.id) === String(campId));
+    // Was: archived AND ended. But a flight that ENDED is finished whether or not it has been
+    // archived yet, and the renewal case that matters most is exactly the un-archived one: the
+    // 2026 line is still sitting there "active" with a 12/31 end date when January data arrives,
+    // so neither this gate nor redirectToActiveTwin fired and the new month silently booked into
+    // last year's campaign. Keying on the end date covers both. Still flag-don't-forbid, and still
+    // scoped to the booking month, so a row only surfaces in the month AFTER its campaign ended.
     return !!c && archiveEndedBeforeBookingMonth(c);
-  }, [allArchivedIds, fullPool, archiveEndedBeforeBookingMonth]);
+  }, [fullPool, archiveEndedBeforeBookingMonth]);
   // If a remembered mapping resolves to an ARCHIVED campaign but an ACTIVE campaign with the same name
   // (+ platform) exists, prefer the ACTIVE one. This is the "archived the old flight, created a NEW
   // same-name campaign for the new IO" case: the old record is kept archived only to hold its closed
@@ -19025,8 +19031,11 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
   // stale name-memory. Falls through unchanged when the id is already active or has no active twin (so
   // an archived campaign with NO replacement still receives its trailing delivery — the earlier fix).
   const redirectToActiveTwin = React.useCallback((campId) => {
-    if (!campId || !allArchivedIds.has(String(campId))) return campId;
+    if (!campId) return campId;
     const arch = fullPool.find(c => String(c.id) === String(campId));
+    // Redirect away from a FINISHED flight, archived or not (see memoryToClosedArchive). A campaign
+    // that is still running is never redirected, so this only moves data that has nowhere right to go.
+    if (!arch || !(allArchivedIds.has(String(campId)) || archiveEndedBeforeBookingMonth(arch))) return campId;
     const nm = (arch?.campaignName || "").trim().toLowerCase();
     if (!nm) return campId;
     // Only redirect to a twin whose flight has actually STARTED. A rebuilt line scheduled to begin in the
@@ -19039,19 +19048,24 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
     // normally, so next month's drop flows to the new line on its own.
     const _twinToday = getToday();
     const _started = c => !(c && c.startDate && String(c.startDate).slice(0,10) > _twinToday);
+    // A twin must be a DIFFERENT line that is itself still running. This matters now that the function
+    // also fires for an ended-but-not-yet-archived campaign: that line is still in activeCamps, so it
+    // scored 1.0 against ITSELF and "redirected" to itself, quietly restoring the old behaviour. It must
+    // also never hand off to another finished line, or data just hops from one dead flight to the next.
+    const _twinOk = c => c && String(c.id) !== String(campId) && _started(c) && !archiveEndedBeforeBookingMonth(c);
     // 1) exact name + same platform (or same name any platform) — started twins only
-    let twin = activeCamps.find(c => _started(c) && (c.campaignName||"").trim().toLowerCase() === nm && c.platform === arch.platform)
-            || activeCamps.find(c => _started(c) && (c.campaignName||"").trim().toLowerCase() === nm);
+    let twin = activeCamps.find(c => _twinOk(c) && (c.campaignName||"").trim().toLowerCase() === nm && c.platform === arch.platform)
+            || activeCamps.find(c => _twinOk(c) && (c.campaignName||"").trim().toLowerCase() === nm);
     // 2) fuzzy name + SAME platform — catches a renewal that was renamed (e.g. archived
     //    "Shining Star Christian" → active "Shining Star Christian School"). Same platform required so a
     //    DSP line never redirects to the FB twin. High bar (0.6) to avoid unrelated same-partner clients.
     if (!twin) {
       let best=null, bs=0;
-      activeCamps.forEach(c => { if (c.platform !== arch.platform || !_started(c)) return; const s = fuzzyScore(nm, c.campaignName); if (s > bs && s >= 0.6) { bs = s; best = c; } });
+      activeCamps.forEach(c => { if (c.platform !== arch.platform || !_twinOk(c)) return; const s = fuzzyScore(nm, c.campaignName); if (s > bs && s >= 0.6) { bs = s; best = c; } });
       twin = best;
     }
     return twin ? String(twin.id) : campId;
-  }, [allArchivedIds, fullPool, activeCamps]);
+  }, [allArchivedIds, fullPool, activeCamps, archiveEndedBeforeBookingMonth]);
 
   // Reject a remembered mapping that points to a campaign whose PLATFORM can't come from this file's
   // source — e.g. a Facebook/Meta drop resolving to a YouTube or DSP campaign via stale name-memory
@@ -21993,10 +22007,10 @@ function QuickCheckInPanel({ campaigns, archive, setArchive, filtered, setCampai
                               ⚠ {Math.round(rowConf*100)}%
                             </span>
                           )}
-                          {assigned && allArchivedIds.has(String(assigned)) && assignedCamp && archiveEndedBeforeBookingMonth(assignedCamp) && (()=>{
+                          {assigned && assignedCamp && archiveEndedBeforeBookingMonth(assignedCamp) && (()=>{
                             const em = String(assignedCamp.endDate||"").slice(0,7);
                             const lbl = /^\d{4}-\d{2}$/.test(em) ? new Date(+em.slice(0,4), +em.slice(5,7)-1, 1).toLocaleDateString("en-US",{month:"short",year:"numeric"}) : "a prior month";
-                            return <span title={`This is an ARCHIVED campaign whose flight ended ${lbl} — before the current booking month. A new or renewed campaign (possibly a co-worker's) may be the right target; verify before applying.`}
+                            return <span title={`This campaign's flight ended ${lbl} — before the current booking month. A new or renewed campaign (possibly a co-worker's) may be the right target; verify before applying.`}
                               style={{fontSize:9,fontWeight:800,color:"#ef4444",background:_lm?"#fee2e2":"#200808",border:"1px solid #ef444460",borderRadius:3,padding:"0 4px",whiteSpace:"nowrap",flexShrink:0}}>⚠ ended {lbl}</span>;
                           })()}
                           {!isLowConf&&assigned&&rowConf!==undefined&&rowConf<1.0&&(
@@ -22793,8 +22807,16 @@ function RevenueDashboard({ campaigns=[], monthPnl=null, onFinalizeMonth=()=>{},
   const defaultCloseoutMonth = (c, fallback) => {
     const runM = runMonthsOf(c);
     if (!runM.length) return fallback;
-    const last = prevMonthOf(thisMonth);               // last completed month
-    if (runM.includes(last)) return last;
+    // "Last completed month" has to be measured against the REAL calendar, not thisMonth. thisMonth is
+    // anchored to the un-closed WORKING month (pacingNow), so on the first days of January with December
+    // still open, prevMonthOf(thisMonth) resolved to NOVEMBER — a month already locked and reported. A
+    // December close-out then defaulted to booking its finals into November's frozen P&L, moving numbers
+    // the client had already been billed on. A month is complete once the calendar is past it; cap at
+    // thisMonth so an anchored view never defaults FORWARD into a month the tabs aren't showing.
+    const _n = new Date();
+    const _realCur = `${_n.getFullYear()}-${String(_n.getMonth() + 1).padStart(2, "0")}`;
+    const done = runM.filter(m => m < _realCur && m <= thisMonth);
+    if (done.length) return done[done.length - 1];
     const past = runM.filter(m => m <= thisMonth);
     return past.length ? past[past.length - 1] : runM[0];
   };
@@ -31272,7 +31294,14 @@ function AppInner() {
             const [y,m] = month.split("-").map(Number);
             const lastDay = new Date(y, m, 0).getDate();
             const dstamp = `${String(m).padStart(2,"0")}/${String(lastDay).padStart(2,"0")}/${y}`;
-            const curMo = `${new Date().getFullYear()}-${String(new Date().getMonth()+1).padStart(2,"0")}`;
+            // Anchor to pacingNow() — the un-closed WORKING month the Revenue tab is actually showing — not
+            // the raw calendar month. commitCampaignMonth was fixed for this; THIS copy was missed, so from
+            // Jan 1 (December still open) every Revenue-tab correction to December failed both tests below:
+            // curMo read "2027-01" while month was "2026-12". Only metricSeries was written — the headline,
+            // the live-MTD mirror and the freshness stamps were all skipped, so the row kept saying
+            // "⏳ pending" and the typed numbers vanished on the next render.
+            const _pn = pacingNow();
+            const curMo = `${_pn.getFullYear()}-${String(_pn.getMonth()+1).padStart(2,"0")}`;
             const patch = (x)=>{
               const series = (Array.isArray(x.metricSeries)?x.metricSeries:[]).filter(e=>{ const d=parseSeriesDate(e&&e.d); return !(d && d.getFullYear()===y && d.getMonth()===m-1); });
               series.push({ d:dstamp, i:impr||0, s:(spend==null?0:spend), vv:views||0 });
